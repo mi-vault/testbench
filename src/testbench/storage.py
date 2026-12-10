@@ -1,0 +1,473 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import secrets
+import sqlite3
+import threading
+import time
+from dataclasses import dataclass
+
+from testbench.security import hash_token
+
+
+class NotFoundError(KeyError):
+    """Raised when a requested project, feedback entry, or event does not exist."""
+
+
+class ConflictError(ValueError):
+    """Raised on duplicate project registration, idempotency conflict, or stale optimistic lock."""
+
+
+@dataclass(frozen=True)
+class ProjectSummary:
+    """Aggregated testing report metrics and user-acclaim evaluation."""
+
+    project_slug: str
+    total_feedback: int
+    issue_free_count: int
+    issue_free_pct: float
+    avg_satisfaction: float
+    satisfied_pct: float
+    likes_count: int
+    like_rate_pct: float
+    total_errors: int
+    user_acclaimed: bool
+
+
+class TtlSummaryCache:
+    """Thread-safe short-TTL cache reducing read pressure on hot summary queries."""
+
+    def __init__(self, ttl_seconds: float) -> None:
+        self._ttl = ttl_seconds
+        self._lock = threading.Lock()
+        self._entries: dict[str, tuple[float, ProjectSummary]] = {}
+
+    def get(self, key: str) -> ProjectSummary | None:
+        """Returns cached summary when unexpired."""
+        now = time.monotonic()
+        with self._lock:
+            item = self._entries.get(key)
+            if not item or now >= item[0]:
+                self._entries.pop(key, None)
+                return None
+            return item[1]
+
+    def set(self, key: str, value: ProjectSummary) -> None:
+        """Stores summary snapshot for ttl_seconds."""
+        with self._lock:
+            self._entries[key] = (time.monotonic() + self._ttl, value)
+
+    def invalidate(self, key: str) -> None:
+        """Evicts a project cache entry after mutations."""
+        with self._lock:
+            self._entries.pop(key, None)
+
+
+class PulseRepository:
+    """SQLite-backed relational store mirroring the indexed PostgreSQL schema."""
+
+    def __init__(self, db_path: str, pepper: str, cache_ttl_seconds: float = 5.0) -> None:
+        self._pepper = pepper
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(db_path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self.cache = TtlSummaryCache(cache_ttl_seconds)
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        """Creates indexed tables for projects, feedback, errors, outbox, postmortems, and idempotency."""
+        with self._lock, self._conn:
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS projects (
+                    slug TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    ingest_token_hash TEXT NOT NULL,
+                    webhook_url TEXT,
+                    active INTEGER NOT NULL DEFAULT 1,
+                    created_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS feedback_entries (
+                    id TEXT PRIMARY KEY,
+                    project_slug TEXT NOT NULL,
+                    satisfaction INTEGER NOT NULL,
+                    no_issues INTEGER NOT NULL,
+                    liked INTEGER NOT NULL,
+                    comment TEXT NOT NULL,
+                    app_version TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'new',
+                    version INTEGER NOT NULL DEFAULT 1,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_fb_proj ON feedback_entries(project_slug, created_at DESC);
+                CREATE TABLE IF NOT EXISTS error_events (
+                    id TEXT PRIMARY KEY,
+                    project_slug TEXT NOT NULL,
+                    error_code TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    environment TEXT NOT NULL,
+                    app_version TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_err_proj_fp ON error_events(project_slug, fingerprint);
+                CREATE TABLE IF NOT EXISTS outbox_events (
+                    id TEXT PRIMARY KEY,
+                    topic TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    max_attempts INTEGER NOT NULL DEFAULT 3,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    next_retry_at REAL NOT NULL,
+                    last_error TEXT,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_outbox_due ON outbox_events(status, next_retry_at);
+                CREATE TABLE IF NOT EXISTS postmortems (
+                    id TEXT PRIMARY KEY,
+                    project_slug TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    root_cause TEXT NOT NULL,
+                    action_items TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS idempotency_keys (
+                    scope_key TEXT PRIMARY KEY,
+                    payload_hash TEXT NOT NULL,
+                    status_code INTEGER NOT NULL,
+                    response_json TEXT NOT NULL
+                );
+                """
+            )
+
+    def create_project(self, slug: str, name: str, webhook_url: str | None = None) -> dict[str, str]:
+        """Registers a project and returns its metadata alongside a one-time ingest token."""
+        raw_token = f"tb_ing_{secrets.token_urlsafe(24)}"
+        token_hash = hash_token(raw_token, self._pepper)
+        now = time.time()
+        with self._lock:
+            existing = self._conn.execute("SELECT 1 FROM projects WHERE slug = ?", (slug,)).fetchone()
+            if existing:
+                raise ConflictError("Project slug already exists")
+            with self._conn:
+                self._conn.execute(
+                    "INSERT INTO projects(slug, name, ingest_token_hash, webhook_url, active, created_at) VALUES (?, ?, ?, ?, 1, ?)",
+                    (slug, name, token_hash, webhook_url, now),
+                )
+        return {"slug": slug, "name": name, "ingest_token": raw_token}
+
+    def get_project(self, slug: str) -> sqlite3.Row:
+        """Fetches a registered project row or raises NotFoundError."""
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM projects WHERE slug = ?", (slug,)).fetchone()
+        if not row:
+            raise NotFoundError("Project not found")
+        return row
+
+    def check_idempotency(self, scope: str, key: str, payload_hash: str) -> tuple[int, dict[str, object]] | None:
+        """Returns cached response for matching Idempotency-Key or raises ConflictError."""
+        compound = f"{scope}:{key}"
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT payload_hash, status_code, response_json FROM idempotency_keys WHERE scope_key = ?",
+                (compound,),
+            ).fetchone()
+        if not row:
+            return None
+        if row["payload_hash"] != payload_hash:
+            raise ConflictError("Idempotency-Key reused with different payload")
+        return int(row["status_code"]), json.loads(row["response_json"])
+
+    def save_idempotency(self, scope: str, key: str, payload_hash: str, status: int, body: dict[str, object]) -> None:
+        """Persists idempotent response snapshot for duplicate retry defense."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO idempotency_keys(scope_key, payload_hash, status_code, response_json) VALUES (?, ?, ?, ?)",
+                (f"{scope}:{key}", payload_hash, status, json.dumps(body)),
+            )
+
+    def record_feedback(
+        self,
+        project_slug: str,
+        satisfaction: int,
+        no_issues: bool,
+        liked: bool,
+        comment: str,
+        app_version: str,
+    ) -> dict[str, object]:
+        """Inserts feedback and enqueues an outbox notification atomically."""
+        self.get_project(project_slug)
+        fb_id = f"fb_{secrets.token_hex(8)}"
+        outbox_id = f"evt_{secrets.token_hex(8)}"
+        now = time.time()
+        payload = json.dumps(
+            {
+                "id": fb_id,
+                "project_slug": project_slug,
+                "satisfaction": satisfaction,
+                "no_issues": no_issues,
+                "liked": liked,
+            }
+        )
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO feedback_entries(id, project_slug, satisfaction, no_issues, liked, comment, app_version, status, version, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 'new', 1, ?)",
+                (fb_id, project_slug, satisfaction, int(no_issues), int(liked), comment, app_version, now),
+            )
+            self._conn.execute(
+                "INSERT INTO outbox_events(id, topic, payload_json, attempts, max_attempts, status, next_retry_at, created_at) "
+                "VALUES (?, 'feedback.created', ?, 0, 3, 'pending', ?, ?)",
+                (outbox_id, payload, now, now),
+            )
+        self.cache.invalidate(project_slug)
+        return {"id": fb_id, "project_slug": project_slug, "status": "new", "version": 1}
+
+    def update_feedback_status(self, feedback_id: str, new_status: str, expected_version: int) -> dict[str, object]:
+        """Updates feedback triage status using optimistic locking on version."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, project_slug, version FROM feedback_entries WHERE id = ?",
+                (feedback_id,),
+            ).fetchone()
+            if not row:
+                raise NotFoundError("Feedback entry not found")
+            with self._conn:
+                cur = self._conn.execute(
+                    "UPDATE feedback_entries SET status = ?, version = version + 1 WHERE id = ? AND version = ?",
+                    (new_status, feedback_id, expected_version),
+                )
+                if cur.rowcount == 0:
+                    raise ConflictError("Optimistic lock version mismatch")
+        self.cache.invalidate(str(row["project_slug"]))
+        return {"id": feedback_id, "status": new_status, "version": expected_version + 1}
+
+    def record_error(
+        self,
+        project_slug: str,
+        error_code: str,
+        message: str,
+        environment: str,
+        app_version: str,
+        severity: str,
+    ) -> dict[str, object]:
+        """Ingests sanitized error telemetry and queues critical alerts."""
+        self.get_project(project_slug)
+        err_id = f"err_{secrets.token_hex(8)}"
+        fingerprint = hashlib.sha256(f"{project_slug}:{error_code}:{message[:80]}".encode("utf-8")).hexdigest()[:16]
+        now = time.time()
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO error_events(id, project_slug, error_code, fingerprint, message, environment, app_version, severity, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (err_id, project_slug, error_code, fingerprint, message, environment, app_version, severity, now),
+            )
+            if severity in ("high", "critical"):
+                outbox_id = f"evt_{secrets.token_hex(8)}"
+                payload = json.dumps(
+                    {
+                        "id": err_id,
+                        "project_slug": project_slug,
+                        "error_code": error_code,
+                        "fingerprint": fingerprint,
+                        "severity": severity,
+                    }
+                )
+                self._conn.execute(
+                    "INSERT INTO outbox_events(id, topic, payload_json, attempts, max_attempts, status, next_retry_at, created_at) "
+                    "VALUES (?, 'error.alert', ?, 0, 3, 'pending', ?, ?)",
+                    (outbox_id, payload, now, now),
+                )
+        self.cache.invalidate(project_slug)
+        return {"id": err_id, "fingerprint": fingerprint, "severity": severity}
+
+    def get_summary(self, project_slug: str) -> ProjectSummary:
+        """Computes indexed single-pass summary metrics with TTL caching."""
+        cached = self.cache.get(project_slug)
+        if cached:
+            return cached
+        self.get_project(project_slug)
+        with self._lock:
+            fb_row = self._conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total,
+                    COALESCE(SUM(no_issues), 0) AS issue_free,
+                    COALESCE(SUM(liked), 0) AS likes,
+                    COALESCE(AVG(satisfaction), 0.0) AS avg_sat,
+                    COALESCE(SUM(CASE WHEN satisfaction >= 4 THEN 1 ELSE 0 END), 0) AS satisfied
+                FROM feedback_entries
+                WHERE project_slug = ?
+                """,
+                (project_slug,),
+            ).fetchone()
+            err_row = self._conn.execute(
+                "SELECT COUNT(*) AS total FROM error_events WHERE project_slug = ?",
+                (project_slug,),
+            ).fetchone()
+
+        total = int(fb_row["total"])
+        issue_free = int(fb_row["issue_free"])
+        likes = int(fb_row["likes"])
+        satisfied = int(fb_row["satisfied"])
+        avg_sat = round(float(fb_row["avg_sat"]), 2) if total else 0.0
+        issue_free_pct = round((issue_free / total) * 100.0, 2) if total else 0.0
+        satisfied_pct = round((satisfied / total) * 100.0, 2) if total else 0.0
+        like_rate_pct = round((likes / total) * 100.0, 2) if total else 0.0
+        acclaimed = total >= 5 and avg_sat >= 4.2 and issue_free_pct >= 80.0
+
+        summary = ProjectSummary(
+            project_slug=project_slug,
+            total_feedback=total,
+            issue_free_count=issue_free,
+            issue_free_pct=issue_free_pct,
+            avg_satisfaction=avg_sat,
+            satisfied_pct=satisfied_pct,
+            likes_count=likes,
+            like_rate_pct=like_rate_pct,
+            total_errors=int(err_row["total"]),
+            user_acclaimed=acclaimed,
+        )
+        self.cache.set(project_slug, summary)
+        return summary
+
+    def get_admin_report(self, project_slug: str) -> dict[str, object]:
+        """Builds full admin quality report including top error clusters and recent feedback."""
+        summary = self.get_summary(project_slug)
+        with self._lock:
+            clusters = [
+                dict(r)
+                for r in self._conn.execute(
+                    """
+                    SELECT fingerprint, error_code, severity, COUNT(*) AS occurrences
+                    FROM error_events
+                    WHERE project_slug = ?
+                    GROUP BY fingerprint, error_code, severity
+                    ORDER BY occurrences DESC
+                    LIMIT 20
+                    """,
+                    (project_slug,),
+                ).fetchall()
+            ]
+            recent_fb = [
+                dict(r)
+                for r in self._conn.execute(
+                    """
+                    SELECT id, satisfaction, no_issues, liked, comment, app_version, status, version
+                    FROM feedback_entries
+                    WHERE project_slug = ?
+                    ORDER BY created_at DESC
+                    LIMIT 25
+                    """,
+                    (project_slug,),
+                ).fetchall()
+            ]
+            postmortems = [
+                dict(r)
+                for r in self._conn.execute(
+                    "SELECT id, title, severity, root_cause, action_items FROM postmortems WHERE project_slug = ? ORDER BY created_at DESC LIMIT 10",
+                    (project_slug,),
+                ).fetchall()
+            ]
+
+        return {
+            "project_slug": summary.project_slug,
+            "metrics": {
+                "total_feedback": summary.total_feedback,
+                "issue_free_count": summary.issue_free_count,
+                "issue_free_pct": summary.issue_free_pct,
+                "avg_satisfaction": summary.avg_satisfaction,
+                "satisfied_pct": summary.satisfied_pct,
+                "likes_count": summary.likes_count,
+                "like_rate_pct": summary.like_rate_pct,
+                "total_errors": summary.total_errors,
+                "user_acclaimed": summary.user_acclaimed,
+            },
+            "error_clusters": clusters,
+            "recent_feedback": recent_fb,
+            "postmortems": postmortems,
+        }
+
+    def create_postmortem(
+        self,
+        project_slug: str,
+        title: str,
+        root_cause: str,
+        action_items: str,
+        severity: str,
+    ) -> dict[str, object]:
+        """Records an incident postmortem linked to a tracked project."""
+        self.get_project(project_slug)
+        pm_id = f"pm_{secrets.token_hex(6)}"
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO postmortems(id, project_slug, title, root_cause, action_items, severity, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (pm_id, project_slug, title, root_cause, action_items, severity, time.time()),
+            )
+        return {"id": pm_id, "project_slug": project_slug, "title": title, "severity": severity}
+
+    def fetch_due_outbox(self, now: float) -> list[dict[str, object]]:
+        """Fetches pending outbox events whose retry timestamp is due."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM outbox_events WHERE status = 'pending' AND next_retry_at <= ? ORDER BY created_at ASC LIMIT 50",
+                (now,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_outbox_delivered(self, event_id: str) -> None:
+        """Marks an outbox event as delivered."""
+        with self._lock, self._conn:
+            self._conn.execute("UPDATE outbox_events SET status = 'delivered' WHERE id = ?", (event_id,))
+
+    def mark_outbox_retry(
+        self,
+        event_id: str,
+        attempts: int,
+        max_attempts: int,
+        next_retry_at: float,
+        error_msg: str,
+    ) -> None:
+        """Advances retry count with backoff or promotes event to dead_letter status."""
+        status = "dead_letter" if attempts >= max_attempts else "pending"
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE outbox_events SET attempts = ?, status = ?, next_retry_at = ?, last_error = ? WHERE id = ?",
+                (attempts, status, next_retry_at, error_msg, event_id),
+            )
+
+    def list_dlq(self) -> list[dict[str, object]]:
+        """Lists all dead-lettered events awaiting admin inspection or replay."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, topic, payload_json, attempts, last_error, created_at FROM outbox_events WHERE status = 'dead_letter' ORDER BY created_at DESC"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def replay_dlq_event(self, event_id: str) -> dict[str, object]:
+        """Resets a dead-lettered event to pending for immediate reprocessing."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id FROM outbox_events WHERE id = ? AND status = 'dead_letter'",
+                (event_id,),
+            ).fetchone()
+            if not row:
+                raise NotFoundError("Dead-letter event not found")
+            with self._conn:
+                self._conn.execute(
+                    "UPDATE outbox_events SET status = 'pending', attempts = 0, next_retry_at = ? WHERE id = ?",
+                    (time.time(), event_id),
+                )
+        return {"id": event_id, "status": "pending"}
+
+    def list_recent_events_for_stream(self, limit: int = 10) -> list[dict[str, object]]:
+        """Reads recent outbox payloads to populate admin SSE live status snapshots."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, topic, status, payload_json, created_at FROM outbox_events ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]

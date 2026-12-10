@@ -1,0 +1,80 @@
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from typing import Mapping
+
+_WEAK_MARKERS = ("replace-with-", "changeme", "default", "secret", "example", "test-only")
+
+
+class ConfigError(ValueError):
+    """Raised when runtime environment settings violate fail-closed security checks."""
+
+
+def _is_weak_secret(value: str) -> bool:
+    """Rejects short or template-placeholder secret strings."""
+    cleaned = value.strip()
+    if len(cleaned) < 32:
+        return True
+    low = cleaned.lower()
+    return any(marker in low for marker in _WEAK_MARKERS)
+
+
+def _parse_bool(raw: str | None, default: bool = False) -> bool:
+    """Parses strict boolean environment values."""
+    if raw is None:
+        return default
+    val = raw.strip().lower()
+    if val in ("1", "true", "yes"):
+        return True
+    if val in ("0", "false", "no"):
+        return False
+    raise ConfigError(f"Invalid boolean setting: {raw!r}")
+
+
+@dataclass(frozen=True)
+class Settings:
+    """Validated runtime settings ensuring debug stays off in production."""
+
+    env: str
+    debug: bool
+    host: str
+    port: int
+    admin_token: str
+    webhook_secret: str
+    api_key_pepper: str
+    db_path: str = ":memory:"
+    rate_limit_per_min: int = 30
+    cache_ttl_seconds: float = 5.0
+
+    def __post_init__(self) -> None:
+        if self.env not in ("production", "staging", "development"):
+            raise ConfigError("TESTBENCH_ENV must be production, staging, or development")
+        if self.env == "production" and self.debug:
+            raise ConfigError("TESTBENCH_DEBUG must be false in production")
+        if self.rate_limit_per_min <= 0:
+            raise ConfigError("TESTBENCH_RATE_LIMIT_PER_MIN must be positive")
+        for key_name, secret in (
+            ("TESTBENCH_ADMIN_TOKEN", self.admin_token),
+            ("TESTBENCH_WEBHOOK_SECRET", self.webhook_secret),
+            ("TESTBENCH_API_KEY_PEPPER", self.api_key_pepper),
+        ):
+            if _is_weak_secret(secret):
+                raise ConfigError(f"{key_name} must be at least 32 non-placeholder characters")
+
+    @classmethod
+    def from_env(cls, environ: Mapping[str, str] | None = None) -> Settings:
+        """Loads and validates configuration from environment variables."""
+        src = os.environ if environ is None else environ
+        return cls(
+            env=src.get("TESTBENCH_ENV", "production").strip().lower(),
+            debug=_parse_bool(src.get("TESTBENCH_DEBUG"), default=False),
+            host=src.get("TESTBENCH_HOST", "0.0.0.0"),
+            port=int(src.get("TESTBENCH_PORT", "8080")),
+            admin_token=src.get("TESTBENCH_ADMIN_TOKEN", ""),
+            webhook_secret=src.get("TESTBENCH_WEBHOOK_SECRET", ""),
+            api_key_pepper=src.get("TESTBENCH_API_KEY_PEPPER", ""),
+            db_path=src.get("TESTBENCH_DB_PATH", ":memory:"),
+            rate_limit_per_min=int(src.get("TESTBENCH_RATE_LIMIT_PER_MIN", "30")),
+            cache_ttl_seconds=float(src.get("TESTBENCH_CACHE_TTL_SECONDS", "5.0")),
+        )
