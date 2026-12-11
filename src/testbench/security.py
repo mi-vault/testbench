@@ -3,11 +3,13 @@ from __future__ import annotations
 import hashlib
 import hmac
 import html
+import ipaddress
 import logging
 import re
 import threading
 import time
 from collections import deque
+from urllib.parse import urlparse
 
 SECURITY_HEADERS: dict[str, str] = {
     "Strict-Transport-Security": "max-age=63072000; includeSubDomains; preload",
@@ -22,9 +24,17 @@ SECURITY_HEADERS: dict[str, str] = {
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,47}$")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _SECRET_RE = re.compile(
-    r"(tb_ing_[A-Za-z0-9_-]+|(?:bearer|token|secret|password|api_key)\s*[=:]\s*['\"]?[A-Za-z0-9._=-]+)",
+    r"(tb_ing_[A-Za-z0-9_-]+|fe_live_[A-Za-z0-9_-]+|Bearer\s+[A-Za-z0-9._=-]+|(?:bearer|token|secret|password|api_key)\s*[=:]\s*['\"]?[A-Za-z0-9._=-]+)",
     re.IGNORECASE,
 )
+
+
+class PayloadTooLargeError(ValueError):
+    """Raised when an HTTP request body exceeds maximum permitted size."""
+
+
+class UnsupportedMediaError(ValueError):
+    """Raised when a mutation request uses a disallowed Content-Type."""
 
 
 class AuthError(PermissionError):
@@ -62,6 +72,35 @@ def sanitize_text(raw: str, max_len: int, *, allow_empty: bool = False) -> str:
 def escape_html(value: str) -> str:
     """Escapes untrusted text for safe HTML export rendering."""
     return html.escape(value, quote=True)
+
+
+def scrub_secrets(value: str) -> str:
+    """Masks bearer tokens, ingest keys, and credential patterns in untrusted strings."""
+    return _SECRET_RE.sub("[REDACTED]", value)
+
+
+def validate_safe_webhook_url(raw_url: str) -> str:
+    """Validates external HTTPS webhook URLs and blocks loopback or private SSRF targets."""
+    cleaned = sanitize_text(raw_url, max_len=300)
+    parsed = urlparse(cleaned)
+    if parsed.scheme != "https" or not parsed.netloc or not parsed.hostname:
+        raise InputError("webhook_url must be a valid https:// URL")
+    if parsed.username or parsed.password:
+        raise InputError("webhook_url cannot embed credentials")
+
+    host = parsed.hostname.strip().lower()
+    if host in ("localhost", "localhost.localdomain") or host.endswith(".local") or host.endswith(".internal"):
+        raise InputError("webhook_url cannot target internal hostnames")
+
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None and (
+        ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified
+    ):
+        raise InputError("webhook_url cannot target private or loopback IPs")
+    return cleaned
 
 
 def hash_token(raw_token: str, pepper: str) -> str:
@@ -138,9 +177,14 @@ class SlidingWindowRateLimiter:
 
 
 class RedactingFilter(logging.Filter):
-    """Scrubs tokens and credentials from log records."""
+    """Scrubs tokens and credentials from log messages and format arguments."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         if isinstance(record.msg, str):
-            record.msg = _SECRET_RE.sub("[REDACTED]", record.msg)
+            record.msg = scrub_secrets(record.msg)
+        if record.args:
+            redacted = []
+            for arg in record.args if isinstance(record.args, tuple) else (record.args,):
+                redacted.append(scrub_secrets(arg) if isinstance(arg, str) else arg)
+            record.args = tuple(redacted)
         return True

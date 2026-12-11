@@ -46,14 +46,15 @@ class Settings:
     db_path: str = ":memory:"
     rate_limit_per_min: int = 30
     cache_ttl_seconds: float = 5.0
+    max_body_bytes: int = 65536
 
     def __post_init__(self) -> None:
         if self.env not in ("production", "staging", "development"):
             raise ConfigError("TESTBENCH_ENV must be production, staging, or development")
         if self.env == "production" and self.debug:
             raise ConfigError("TESTBENCH_DEBUG must be false in production")
-        if self.rate_limit_per_min <= 0:
-            raise ConfigError("TESTBENCH_RATE_LIMIT_PER_MIN must be positive")
+        if self.rate_limit_per_min <= 0 or self.max_body_bytes <= 0:
+            raise ConfigError("Limits must be positive integers")
         for key_name, secret in (
             ("TESTBENCH_ADMIN_TOKEN", self.admin_token),
             ("TESTBENCH_WEBHOOK_SECRET", self.webhook_secret),
@@ -77,4 +78,5 @@ class Settings:
             db_path=src.get("TESTBENCH_DB_PATH", ":memory:"),
             rate_limit_per_min=int(src.get("TESTBENCH_RATE_LIMIT_PER_MIN", "30")),
             cache_ttl_seconds=float(src.get("TESTBENCH_CACHE_TTL_SECONDS", "5.0")),
+            max_body_bytes=int(src.get("TESTBENCH_MAX_BODY_BYTES", "65536")),
         )

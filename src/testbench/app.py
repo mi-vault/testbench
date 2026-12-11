@@ -10,11 +10,15 @@ from testbench.security import (
     SECURITY_HEADERS,
     AuthError,
     InputError,
+    PayloadTooLargeError,
     RateLimitError,
     SlidingWindowRateLimiter,
+    UnsupportedMediaError,
     escape_html,
     sanitize_slug,
     sanitize_text,
+    scrub_secrets,
+    validate_safe_webhook_url,
     verify_admin_bearer,
     verify_hashed_token,
 )
@@ -80,16 +84,49 @@ class TestBenchService:
             raise AuthError("Invalid or missing ingest token")
 
     def _require_admin(self, headers: dict[str, str]) -> None:
-        """Blocks unauthenticated callers from every /v1/admin/* endpoint."""
+        """Throttles and authenticates callers for every /v1/admin/* endpoint."""
+        client_id = self._header(headers, "X-Client-ID") or "admin"
+        self.rate_limiter.check(f"admin:{client_id}")
         verify_admin_bearer(self._header(headers, "Authorization"), self.settings.admin_token)
+
+    def _parse_json_object(self, headers: dict[str, str], body: bytes) -> dict[str, object]:
+        """Enforces size limit, JSON content type when specified, and top-level object structure."""
+        if len(body) > self.settings.max_body_bytes:
+            raise PayloadTooLargeError("Request body exceeds maximum size")
+        ctype = self._header(headers, "Content-Type")
+        if ctype is not None and not ctype.split(";", 1)[0].strip().lower() == "application/json":
+            raise UnsupportedMediaError("Content-Type must be application/json")
+        try:
+            parsed = json.loads(body.decode("utf-8"))
+        except UnicodeDecodeError as exc:
+            raise InputError("Request body must be valid UTF-8 JSON") from exc
+        if not isinstance(parsed, dict):
+            raise InputError("JSON body must be an object")
+        return parsed
+
+    @staticmethod
+    def _opt_str(data: dict[str, object], key: str, default: str = "") -> str:
+        """Reads a strict string field without coercing non-string JSON types."""
+        val = data.get(key, default)
+        if not isinstance(val, str):
+            raise InputError(f"{key} must be a string")
+        return val
+
+    @staticmethod
+    def _opt_bool(data: dict[str, object], key: str, default: bool = False) -> bool:
+        """Reads a strict boolean field without truthy string coercion."""
+        val = data.get(key, default)
+        if not isinstance(val, bool):
+            raise InputError(f"{key} must be a boolean")
+        return val
 
     def _handle_feedback_submit(self, headers: dict[str, str], body: bytes) -> tuple[int, dict[str, str], bytes]:
         """Validates, deduplicates, and records sanitized user testing feedback."""
         client_id = self._header(headers, "X-Client-ID") or "anon"
         self.rate_limiter.check(f"fb:{client_id}")
 
-        data = json.loads(body.decode("utf-8"))
-        slug = sanitize_slug(str(data.get("project_slug", "")))
+        data = self._parse_json_object(headers, body)
+        slug = sanitize_slug(self._opt_str(data, "project_slug"))
         self._require_ingest_token(headers, slug)
 
         idem_key = self._header(headers, "Idempotency-Key")
@@ -103,10 +140,10 @@ class TestBenchService:
         if isinstance(raw_sat, bool) or not isinstance(raw_sat, int) or not 1 <= raw_sat <= 5:
             raise InputError("satisfaction must be an integer between 1 and 5")
 
-        no_issues = bool(data.get("no_issues", False))
-        liked = bool(data.get("liked", False))
-        comment = sanitize_text(str(data.get("comment", "")), max_len=1000, allow_empty=True)
-        app_version = sanitize_text(str(data.get("app_version", "0.0.0")), max_len=32)
+        no_issues = self._opt_bool(data, "no_issues", False)
+        liked = self._opt_bool(data, "liked", False)
+        comment = sanitize_text(self._opt_str(data, "comment", ""), max_len=1000, allow_empty=True)
+        app_version = sanitize_text(self._opt_str(data, "app_version", "0.0.0"), max_len=32)
 
         res = self.repo.record_feedback(slug, raw_sat, no_issues, liked, comment, app_version)
         if idem_key:
@@ -114,23 +151,24 @@ class TestBenchService:
         return self._json(201, res)
 
     def _handle_error_ingest(self, headers: dict[str, str], body: bytes) -> tuple[int, dict[str, str], bytes]:
-        """Sanitizes and records application/compiler test error events."""
+        """Sanitizes, scrubs secrets from, and records application error events."""
         client_id = self._header(headers, "X-Client-ID") or "anon"
         self.rate_limiter.check(f"err:{client_id}")
 
-        data = json.loads(body.decode("utf-8"))
-        slug = sanitize_slug(str(data.get("project_slug", "")))
+        data = self._parse_json_object(headers, body)
+        slug = sanitize_slug(self._opt_str(data, "project_slug"))
         self._require_ingest_token(headers, slug)
 
-        error_code = sanitize_slug(str(data.get("error_code", "")))
-        message = sanitize_text(str(data.get("message", "")), max_len=500)
-        environment = str(data.get("environment", "production")).strip().lower()
+        error_code = sanitize_slug(self._opt_str(data, "error_code"))
+        raw_message = sanitize_text(self._opt_str(data, "message"), max_len=500)
+        message = scrub_secrets(raw_message)
+        environment = self._opt_str(data, "environment", "production").strip().lower()
         if environment not in _ALLOWED_ENVIRONMENTS:
             raise InputError("Invalid environment")
-        severity = str(data.get("severity", "medium")).strip().lower()
+        severity = self._opt_str(data, "severity", "medium").strip().lower()
         if severity not in _ALLOWED_SEVERITIES:
             raise InputError("Invalid severity")
-        app_version = sanitize_text(str(data.get("app_version", "0.0.0")), max_len=32)
+        app_version = sanitize_text(self._opt_str(data, "app_version", "0.0.0"), max_len=32)
 
         res = self.repo.record_error(slug, error_code, message, environment, app_version, severity)
         return self._json(201, res)
@@ -199,16 +237,20 @@ class TestBenchService:
                 self._require_admin(hdrs)
 
                 if method == "POST" and path == "/v1/admin/projects":
-                    data = json.loads(body.decode("utf-8"))
-                    slug = sanitize_slug(str(data.get("slug", "")))
-                    name = sanitize_text(str(data.get("name", "")), max_len=100)
-                    webhook_url = data.get("webhook_url")
-                    if webhook_url is not None:
-                        cleaned_url = sanitize_text(str(webhook_url), max_len=300)
-                        if not cleaned_url.startswith("https://"):
-                            raise InputError("webhook_url must use https://")
-                        webhook_url = cleaned_url
+                    data = self._parse_json_object(hdrs, body)
+                    slug = sanitize_slug(self._opt_str(data, "slug"))
+                    name = sanitize_text(self._opt_str(data, "name"), max_len=100)
+                    raw_webhook = data.get("webhook_url")
+                    webhook_url: str | None = None
+                    if raw_webhook is not None:
+                        if not isinstance(raw_webhook, str):
+                            raise InputError("webhook_url must be a string")
+                        webhook_url = validate_safe_webhook_url(raw_webhook)
                     return self._json(201, self.repo.create_project(slug, name, webhook_url))
+
+                if method == "POST" and path.startswith("/v1/admin/projects/") and path.endswith("/rotate-token"):
+                    slug = sanitize_slug(path[len("/v1/admin/projects/") : -len("/rotate-token")])
+                    return self._json(200, self.repo.rotate_ingest_token(slug))
 
                 if method == "GET" and path.startswith("/v1/admin/reports/"):
                     slug = sanitize_slug(path[len("/v1/admin/reports/") :])
@@ -219,34 +261,41 @@ class TestBenchService:
 
                 if method == "PATCH" and path.startswith("/v1/admin/feedback/"):
                     fb_id = sanitize_text(path[len("/v1/admin/feedback/") :], max_len=40)
-                    data = json.loads(body.decode("utf-8"))
-                    new_status = str(data.get("status", "")).strip().lower()
+                    data = self._parse_json_object(hdrs, body)
+                    new_status = self._opt_str(data, "status").strip().lower()
                     if new_status not in _ALLOWED_FEEDBACK_STATUSES:
                         raise InputError("Invalid feedback status")
                     expected_ver = data.get("expected_version")
                     if isinstance(expected_ver, bool) or not isinstance(expected_ver, int) or expected_ver < 1:
                         raise InputError("expected_version must be a positive integer")
-                    return self._json(200, self.repo.update_feedback_status(fb_id, new_status, expected_ver))
+                    out = self.repo.update_feedback_status(fb_id, new_status, expected_ver)
+                    self.repo.record_audit("admin", "feedback.triaged", f"{fb_id}:{new_status}")
+                    return self._json(200, out)
 
                 if method == "POST" and path == "/v1/admin/postmortems":
-                    data = json.loads(body.decode("utf-8"))
-                    slug = sanitize_slug(str(data.get("project_slug", "")))
-                    title = sanitize_text(str(data.get("title", "")), max_len=160)
-                    root_cause = sanitize_text(str(data.get("root_cause", "")), max_len=2000)
-                    action_items = sanitize_text(str(data.get("action_items", "")), max_len=2000)
-                    severity = str(data.get("severity", "high")).strip().lower()
+                    data = self._parse_json_object(hdrs, body)
+                    slug = sanitize_slug(self._opt_str(data, "project_slug"))
+                    title = sanitize_text(self._opt_str(data, "title"), max_len=160)
+                    root_cause = sanitize_text(self._opt_str(data, "root_cause"), max_len=2000)
+                    action_items = sanitize_text(self._opt_str(data, "action_items"), max_len=2000)
+                    severity = self._opt_str(data, "severity", "high").strip().lower()
                     if severity not in _ALLOWED_SEVERITIES:
                         raise InputError("Invalid severity")
-                    return self._json(
-                        201, self.repo.create_postmortem(slug, title, root_cause, action_items, severity)
-                    )
+                    pm = self.repo.create_postmortem(slug, title, root_cause, action_items, severity)
+                    self.repo.record_audit("admin", "postmortem.created", str(pm["id"]))
+                    return self._json(201, pm)
 
                 if method == "GET" and path == "/v1/admin/dlq":
                     return self._json(200, {"events": self.repo.list_dlq()})
 
                 if method == "POST" and path.startswith("/v1/admin/dlq/") and path.endswith("/replay"):
                     evt_id = sanitize_text(path[len("/v1/admin/dlq/") : -len("/replay")], max_len=40)
-                    return self._json(200, self.repo.replay_dlq_event(evt_id))
+                    out = self.repo.replay_dlq_event(evt_id)
+                    self.repo.record_audit("admin", "dlq.replayed", evt_id)
+                    return self._json(200, out)
+
+                if method == "GET" and path == "/v1/admin/audit":
+                    return self._json(200, {"entries": self.repo.list_audit_logs()})
 
                 if method == "GET" and path == "/v1/admin/stream":
                     return self._sse(self.repo.list_recent_events_for_stream())
@@ -258,6 +307,10 @@ class TestBenchService:
             return self._json(404, {"error": str(exc)})
         except ConflictError as exc:
             return self._json(409, {"error": str(exc)})
+        except PayloadTooLargeError as exc:
+            return self._json(413, {"error": str(exc)})
+        except UnsupportedMediaError as exc:
+            return self._json(415, {"error": str(exc)})
         except RateLimitError as exc:
             return self._json(429, {"error": str(exc)})
         except (InputError, json.JSONDecodeError, ValueError) as exc:

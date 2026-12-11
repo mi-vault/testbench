@@ -140,6 +140,14 @@ class PulseRepository:
                     status_code INTEGER NOT NULL,
                     response_json TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS audit_logs (
+                    id TEXT PRIMARY KEY,
+                    actor TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC);
                 """
             )
 
@@ -148,6 +156,7 @@ class PulseRepository:
         raw_token = f"tb_ing_{secrets.token_urlsafe(24)}"
         token_hash = hash_token(raw_token, self._pepper)
         now = time.time()
+        audit_id = f"aud_{secrets.token_hex(6)}"
         with self._lock:
             existing = self._conn.execute("SELECT 1 FROM projects WHERE slug = ?", (slug,)).fetchone()
             if existing:
@@ -157,7 +166,32 @@ class PulseRepository:
                     "INSERT INTO projects(slug, name, ingest_token_hash, webhook_url, active, created_at) VALUES (?, ?, ?, ?, 1, ?)",
                     (slug, name, token_hash, webhook_url, now),
                 )
+                self._conn.execute(
+                    "INSERT INTO audit_logs(id, actor, action, target, created_at) VALUES (?, 'admin', 'project.created', ?, ?)",
+                    (audit_id, slug, now),
+                )
         return {"slug": slug, "name": name, "ingest_token": raw_token}
+
+    def rotate_ingest_token(self, slug: str) -> dict[str, str]:
+        """Replaces a project ingest token hash, immediately invalidating the old token."""
+        raw_token = f"tb_ing_{secrets.token_urlsafe(24)}"
+        token_hash = hash_token(raw_token, self._pepper)
+        now = time.time()
+        audit_id = f"aud_{secrets.token_hex(6)}"
+        with self._lock:
+            row = self._conn.execute("SELECT slug FROM projects WHERE slug = ?", (slug,)).fetchone()
+            if not row:
+                raise NotFoundError("Project not found")
+            with self._conn:
+                self._conn.execute(
+                    "UPDATE projects SET ingest_token_hash = ? WHERE slug = ?",
+                    (token_hash, slug),
+                )
+                self._conn.execute(
+                    "INSERT INTO audit_logs(id, actor, action, target, created_at) VALUES (?, 'admin', 'token.rotated', ?, ?)",
+                    (audit_id, slug, now),
+                )
+        return {"slug": slug, "ingest_token": raw_token}
 
     def get_project(self, slug: str) -> sqlite3.Row:
         """Fetches a registered project row or raises NotFoundError."""
@@ -468,6 +502,24 @@ class PulseRepository:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT id, topic, status, payload_json, created_at FROM outbox_events ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def record_audit(self, actor: str, action: str, target: str) -> None:
+        """Appends an immutable security audit log record."""
+        audit_id = f"aud_{secrets.token_hex(6)}"
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO audit_logs(id, actor, action, target, created_at) VALUES (?, ?, ?, ?, ?)",
+                (audit_id, actor, action, target, time.time()),
+            )
+
+    def list_audit_logs(self, limit: int = 50) -> list[dict[str, object]]:
+        """Returns recent security audit records for admin review."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, actor, action, target, created_at FROM audit_logs ORDER BY created_at DESC LIMIT ?",
                 (limit,),
             ).fetchall()
         return [dict(r) for r in rows]
