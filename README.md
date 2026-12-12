@@ -11,6 +11,9 @@ Open-source central testing, feedback, error telemetry, and user-acclaim analyti
 
 ## Documentation
 
+- [How TestBench Works](docs/HOW_IT_WORKS.md)
+- [Devlog & Lab Notebook](DEVLOG.md)
+- [Roadmap (step by step)](docs/ROADMAP.md)
 - [System Design & Distributed Patterns](docs/SYSTEM_DESIGN.md)
 - [PostgreSQL Schema](db/schema.sql)
 - [Security Policy](SECURITY.md)
@@ -22,6 +25,8 @@ Run the full unit, security, outbox/DLQ, and HTTP suite with Python 3.11+:
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
+
+One-command equivalents: `./test.sh` (Linux/macOS) · `.\test.ps1` (Windows).
 
 ### Route Surface
 

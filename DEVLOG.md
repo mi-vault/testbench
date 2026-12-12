@@ -1,0 +1,151 @@
+# TestBench Devlog & Lab Notebook
+
+A collection of notes, architectural decisions, "aha!" moments, and tricky
+edge cases encountered while building TestBench incrementally, step by step —
+the same tracking style as `mibicc`'s devlog. Each numbered section is one
+step: what was built, why, what broke, and how it was verified.
+
+Tracking: [docs/ROADMAP.md](docs/ROADMAP.md) · Pipeline walkthrough:
+[docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md)
+
+---
+
+## 1. Fail-Closed Configuration (`config.py`)
+
+Most hobby servers accept any environment and fail open. TestBench does the
+opposite: `Settings` refuses to construct when `TESTBENCH_DEBUG=true` in
+production, when any of the three secrets (admin token, webhook secret, API
+key pepper) is under 32 characters or matches a known placeholder marker
+(`changeme`, `replace-with-`, `default`, `secret`, `example`, `test-only`),
+or when limits are non-positive. A misconfigured deploy crashes loudly at
+startup instead of silently running insecure. (This rule later caught our
+own CI: dummy test tokens containing the word "secret" were correctly
+rejected — see §9.)
+
+## 2. Storage First (`storage.py`)
+
+Vertical-slice decision: get a runnable, tested core end-to-end before any
+frontend or scaling work. SQLite behind one lock is the zero-dependency
+local store; `db/schema.sql` mirrors it in PostgreSQL (BigSerial ids,
+`REFERENCES projects(slug)`, CHECK constraints) so the production data model
+is designed from day one, not retrofitted.
+
+Key schemas decisions made here and never regretted:
+- Ingest tokens stored only as HMAC-SHA256 hashes (pepper-keyed), generated
+  as `tb_ing_…` with `secrets.token_urlsafe(24)`
+- `version` integer on feedback for optimistic locking (§6)
+- `outbox_events` table from the start (§7) — alerting was designed as part
+  of the data model, not bolted on later
+
+## 3. Feedback Ingest & Idempotency (`app.py` → `/v1/feedback`)
+
+Testers submit `satisfaction` (strict int 1–5), `no_issues`, `liked`,
+comment, app version. Strict typing was a deliberate choice after a real
+bug class: JSON `"false"` (string) must be a `400`, never truthy-coerced.
+
+**Idempotency-Key:** retry-safe submission. First response is snapshotted in
+`idempotency_keys` scoped `fb:{slug}`; a replay returns it with
+`X-Idempotent-Replay: true`, and key reuse with a different payload is a
+`409` (`ConflictError`). Known limitation carried forward: the
+check-then-save here is not yet atomic under concurrent retries (roadmap
+backlog).
+
+## 4. Error Telemetry & Clustering (`/v1/errors`)
+
+Errors are sanitized, secret-scrubbed (`scrub_secrets` masks bearer tokens,
+`tb_ing_…` keys, `token=/password=` patterns), and fingerprinted as
+`sha256("{slug}:{code}:{message[:80]}")[:16]`. Reports group by
+`(fingerprint, error_code, severity)` into clusters with occurrence counts.
+High/critical severities enqueue an `error.alert` outbox event in the same
+transaction. Edge case noted: fingerprints include the raw message prefix,
+so the same bug with different variable numbers (user ids, addresses)
+currently forms separate clusters — normalization is roadmap backlog (Step 9
+era hardening).
+
+## 5. Admin Isolation & Reports (`/v1/admin/*`)
+
+The rule that shapes the whole router: **auth before routing**. Any path
+under `/v1/admin/` must pass the Bearer check (constant-time
+`hmac.compare_digest`) before a handler is even selected; unauthenticated
+calls get `401` and learn nothing about which admin routes exist.
+
+Reports compute single-pass SQL aggregates (issue-free %, avg satisfaction,
+like rate, satisfied %) plus the **User-Acclaimed** rule
+(`total >= 5 and avg >= 4.2 and issue_free >= 80`). The public summary
+exposes only those aggregates — no comments, no error messages. HTML export
+escapes every interpolated value (`escape_html`, `quote=True`).
+
+## 6. Triage, Optimistic Locking, Postmortems & Audit
+
+Feedback status moves `new → acknowledged → resolved | wontfix` via
+`UPDATE … SET status=?, version=version+1 WHERE id=? AND version=?`. A stale
+`expected_version` affects zero rows → `409`. This prevents lost updates when
+two maintainers triage simultaneously, without holding locks across requests.
+
+Postmortems (title, root cause, action items, severity) attach incidents to
+projects, and every admin mutation appends to `audit_logs`
+(`project.created`, `token.rotated`, `feedback.triaged`, …) — the audit
+trail was added in the Phase-1 hardening commit after token rotation made
+"who rotated what, when" a real question.
+
+## 7. Outbox, Backoff, Circuit Breaker & DLQ (`outbox.py`)
+
+Transactional outbox pattern: the alert row commits with the business
+transaction, so a crash cannot lose a notification. `OutboxDispatcher`
+delivers HMAC-signed webhooks (`v1=<digest>` over `timestamp.payload`),
+retries with exponential backoff (`base * 2^attempts`), and dead-letters at
+`max_attempts` for admin inspection/replay (`POST /v1/admin/dlq/{id}/replay`
+resets attempts to 0). A circuit breaker (threshold 3, 30s recovery) stops
+retry storms against a down downstream.
+
+Known limitation: when the breaker is open, events are rescheduled *with*
+attempts incremented, so a long outage can dead-letter events that were
+never actually tried. Fix queued in the hardening backlog. Also note: the
+dispatcher is currently a library (tested, embeddable) — running it as a
+separate worker process is Step 11.
+
+## 8. Hardening Pass (Phase 1 commit)
+
+`e0320f6` ("Phase 1: harden HTTP server, SSRF/CSRF guards, token rotation,
+and audit log") added, each with a regression test in `test_hardening.py`:
+
+- **HTTP server:** pre-read body cap (`413` before JSON decode), invalid
+  `Content-Length` → `400`, suppressed server banner, 10s socket timeout
+- **CSRF guard:** mutations require `Content-Type: application/json`
+  (form-encoded POSTs → `415`); non-object JSON → clean `400`, never `500`
+- **SSRF guard:** webhook URLs must be HTTPS, no embedded credentials, no
+  loopback/localhost/`.local`/`.internal`, no literal private/loopback/
+  link-local/multicast IPs (cloud metadata `169.254.169.254` included)
+- **Token rotation:** old ingest token dies the moment rotation completes
+- **Log redaction:** `RedactingFilter` scrubs secrets from log records
+
+## 9. CI Fix (`f6f600f`)
+
+After a clean repo recreate (see §10 history note), the *original*
+`Security and Tests` workflow failed on its static-check step under current
+Ruff/Bandit versions, while all tests passed. Fixes were minimal and
+behavior-neutral: `E501` added to the Ruff ignore list (long SQL/docstring
+lines are intentional here; all other E-rules still apply), `UP035`
+(`Mapping` from `collections.abc`), `UP012` (unnecessary `encode("utf-8")`),
+`F401` (unused test import), test-only `S106`/`S310` annotations, `B101`
+(`assert` in the report renderer → real `TypeError`), and an annotated
+env-configurable `0.0.0.0` bind (`S104`/`B104`). Lesson recorded: §1's
+fail-closed secret check also rejected the CI smoke-test dummy tokens
+because they contained the word "secret" — the guard working as designed.
+
+## 10. Small-Issues Fix (`181f496`)
+
+Three scoped fixes, one test each:
+
+1. **Error idempotency:** `/v1/errors` lacked dedupe entirely — retries
+   inflated error counts and split clusters. Now mirrors feedback:
+   `err:{slug}` scope, replay header, `409` on payload mismatch.
+2. **Summary rate limit:** the public summary endpoint was the only
+   unthrottled route; now limited like everything else.
+3. **Spoof-proof client identity:** rate-limit keys were derived from a
+   client-supplied `X-Client-ID` header (the server only *defaulted* it
+   from the peer IP), so rotating fake headers evaded throttling. Both
+   transports (stdlib server, FastAPI wrapper) now drop any client-supplied
+   `X-Client-ID` and use the socket peer. Trade-off noted: behind a reverse
+   proxy all clients share the proxy's bucket until a trusted-proxy option
+   lands (roadmap, Step 11).
