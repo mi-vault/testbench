@@ -2,7 +2,6 @@
 
 Open-source central testing, feedback, error telemetry, and report hub for multi-project rollouts (`mibicc`, `foresteye`, and future platforms).
 
-[![CI](https://github.com/mi-vault/testbench/actions/workflows/ci.yml/badge.svg)](https://github.com/mi-vault/testbench/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.11%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
