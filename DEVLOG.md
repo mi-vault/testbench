@@ -5,8 +5,8 @@ edge cases encountered while building TestBench incrementally, step by step —
 the same tracking style as `mibicc`'s devlog. Each numbered section is one
 step: what was built, why, what broke, and how it was verified.
 
-Tracking: [docs/ROADMAP.md](docs/ROADMAP.md) · Pipeline walkthrough:
-[docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md)
+Tracking: [README Roadmap](README.md#roadmap) · Pipeline walkthrough:
+[HOW_IT_WORKS.md](HOW_IT_WORKS.md)
 
 ---
 

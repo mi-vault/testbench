@@ -1,44 +1,101 @@
 # TestBench
 
-Open-source central testing, feedback, error telemetry, and user-acclaim analytics hub built for multi-project rollouts (`mibicc`, `foresteye`, and future platforms).
+Open-source central testing, feedback, error telemetry, and report hub for multi-project rollouts (`mibicc`, `foresteye`, and future platforms).
 
-## Key Capabilities
+[![CI](https://github.com/mi-vault/testbench/actions/workflows/ci.yml/badge.svg)](https://github.com/mi-vault/testbench/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/python-3.11%2B-blue)
+![License](https://img.shields.io/badge/license-MIT-green)
 
-- **Public Testing & Feedback Board:** Collects sanitized user feedback, satisfaction scores (`1..5`), `no_issues_found` confirmations, feature likes, and sanitized runtime error telemetry with `Idempotency-Key` protection.
-- **Protected Admin Reports & Analytics:** Computes per-project **Issue-Free Rate**, **Average Satisfaction**, **Like Rate**, **User-Acclaimed** badge status, error clusters, XSS-safe HTML/JSON report exports, and postmortem tracking.
-- **Built for Open-Source Security:** Fail-closed env validation (`DEBUG=false` in production), strict route isolation (`401`/`403` on all `/v1/admin/*` endpoints), HMAC-hashed ingest tokens, XSS escaping, full security headers, sliding-window rate limiting, and log redaction.
-- **Reliable Event & Alert Pipeline:** Transactional outbox, exponential backoff retries, Dead Letter Queue (DLQ) inspection/replay, optimistic concurrency locking (`version`), and HMAC-SHA256 signed webhook alerts (compatible with QStash / WhatsApp template dispatchers).
+TestBench is a dependency-free Python service designed to be clean, secure, and incrementally verifiable: projects send feedback and errors to one hub, and maintainers get acclaim analytics, triage, and alerts from one place.
 
-## Documentation
+Detailed decisions, edge cases, and learnings are documented in the [Lab Notebook](DEVLOG.md). For a walkthrough of how a request flows through TestBench, see [How TestBench Works](HOW_IT_WORKS.md) and [System Design](docs/SYSTEM_DESIGN.md).
 
-- [How TestBench Works](docs/HOW_IT_WORKS.md)
-- [Devlog & Lab Notebook](DEVLOG.md)
-- [Roadmap (step by step)](docs/ROADMAP.md)
-- [System Design & Distributed Patterns](docs/SYSTEM_DESIGN.md)
-- [PostgreSQL Schema](db/schema.sql)
-- [Security Policy](SECURITY.md)
+## Architecture
 
-## Quickstart
-
-Run the full unit, security, outbox/DLQ, and HTTP suite with Python 3.11+:
-
-```bash
-PYTHONPATH=src python3 -m unittest discover -s tests -v
+```
+[ Tester / SDK / CI ]
+        │
+        ▼
+   [ server.py ]   (HTTP, body cap, real client IP)
+        │
+        ▼
+   [ app.py ]      (Routing, public vs. admin auth)
+        │
+        ▼
+   [ security.py ] (Rate limits, tokens, sanitizing, scrubbing)
+        │
+        ▼
+   [ storage.py ]  (SQLite local / PostgreSQL schema, metrics, outbox)
+        │
+        ▼
+   [ outbox.py ]   (Signed webhooks, backoff retries, DLQ)
 ```
 
-One-command equivalents: `./test.sh` (Linux/macOS) · `.\test.ps1` (Windows).
+## Features
 
-### Route Surface
+- **Feedback & Error Ingest**: Satisfaction (1–5), `no_issues`, likes, and secret-scrubbed error telemetry — idempotency-key protected on both endpoints.
+- **Acclaim Analytics**: Issue-free rate, average satisfaction, like rate, User-Acclaimed badge, and error clusters per project.
+- **Admin Triage**: Feedback statuses with optimistic locking, postmortems, and an audit log.
+- **Reliable Alerts**: Transactional outbox, exponential backoff, circuit breaker, DLQ inspection/replay, HMAC-signed webhooks.
+- **Security by Default**: Fail-closed config, hashed ingest tokens, XSS escaping, security headers, SSRF guards, log redaction.
+
+## Usage
+
+```bash
+# Set the three secrets in .env (see .env.example), then run
+PYTHONPATH=src python3 -m testbench.server
+
+# Submit feedback (after creating a project via the admin API)
+curl -X POST localhost:8080/v1/feedback \
+  -H "X-Ingest-Token: tb_ing_…" -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: run-42' \
+  -d '{"project_slug":"mibicc","satisfaction":5,"no_issues":true,"liked":true}'
+```
 
 | Access | Method | Path | Purpose |
 | :--- | :--- | :--- | :--- |
-| Public | `GET` | `/health` | Minimal readiness check (never leaks config or secrets) |
-| Public | `POST` | `/v1/feedback` | Submit sanitized feedback (`satisfaction`, `no_issues`, `liked`) |
-| Public | `POST` | `/v1/errors` | Ingest error telemetry (sanitized, secret-scrubbed, size-capped) |
-| Public | `GET` | `/v1/projects/{slug}/summary` | Aggregated public acclaim stats only (zero PII or error traces) |
-| Admin | `POST` | `/v1/admin/projects` | Register a tracked project and issue scoped ingest token |
-| Admin | `GET` | `/v1/admin/reports/{slug}` | Full testing analytics report (`JSON` or XSS-safe `HTML` export) |
-| Admin | `PATCH` | `/v1/admin/feedback/{id}` | Triage status update with optimistic locking (`expected_version`) |
-| Admin | `POST` | `/v1/admin/postmortems` | Record incident & postmortem report for project errors |
-| Admin | `GET` | `/v1/admin/dlq` | Inspect or replay dead-letter webhook events |
-| Admin | `GET` | `/v1/admin/stream` | Server-Sent Events (SSE) snapshot feed of recent testing events |
+| Public | `GET` | `/health` | Readiness check |
+| Public | `POST` | `/v1/feedback` | Submit feedback |
+| Public | `POST` | `/v1/errors` | Submit error telemetry |
+| Public | `GET` | `/v1/projects/{slug}/summary` | Public acclaim stats (aggregates only) |
+| Admin | `POST` | `/v1/admin/projects` | Register project, issue ingest token |
+| Admin | `POST` | `/v1/admin/projects/{slug}/rotate-token` | Rotate ingest token |
+| Admin | `GET` | `/v1/admin/reports/{slug}` | Full report (JSON or HTML) |
+| Admin | `PATCH` | `/v1/admin/feedback/{id}` | Triage update (`expected_version`) |
+| Admin | `POST` | `/v1/admin/postmortems` | Record postmortem |
+| Admin | `GET` | `/v1/admin/dlq` | List dead-letter events |
+| Admin | `POST` | `/v1/admin/dlq/{id}/replay` | Replay dead-letter event |
+| Admin | `GET` | `/v1/admin/audit` | Admin audit log |
+| Admin | `GET` | `/v1/admin/stream` | SSE event stream |
+
+## Roadmap
+
+- [x] **Step 1:** Fail-closed config and `/health`
+- [x] **Step 2:** Storage, projects, and hashed ingest tokens
+- [x] **Step 3:** Feedback ingest with idempotency
+- [x] **Step 4:** Error ingest with secret scrubbing and clustering
+- [x] **Step 5:** Admin reports and public acclaim summary
+- [x] **Step 6:** Triage (optimistic locking), postmortems, audit log
+- [x] **Step 7:** Outbox, signed webhooks, backoff, and DLQ
+- [x] **Step 8:** Hardening (SSRF/CSRF guards, rate limiting, CI fix, small-issues fix)
+- [ ] **Step 9:** Test-run ingest (CI results: suite, pass/fail, duration, commit)
+- [ ] **Step 10:** Production mode (FastAPI + PostgreSQL)
+- [ ] **Step 11:** Scale-out (Redis, worker process, atomic idempotency)
+- [ ] **Step 12:** Dashboard and charts (TypeScript + ECharts)
+- [ ] **Step 13:** Free deployment (Docker Compose + Caddy, Tailscale admin access)
+- [ ] **Step 14:** Load testing; Go ingest gateway only if measured traffic demands it
+- [ ] **Step 15:** Optional intelligence (anomaly detection, embeddings, LLM digests)
+
+## Building and Testing
+
+Prerequisites: Python 3.11+ (no other dependencies).
+
+```bash
+./test.sh        # Linux/macOS
+.\test.ps1       # Windows
+# equivalent: PYTHONPATH=src python3 -m unittest discover -s tests -v
+```
+
+## License
+
+MIT
