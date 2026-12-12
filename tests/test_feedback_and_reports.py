@@ -161,3 +161,55 @@ class FeedbackAndReportsTests(unittest.TestCase):
         self.assertEqual(sse_st, 200)
         self.assertEqual(sse_hdrs["Content-Type"], "text/event-stream; charset=utf-8")
         self.assertIn("event: feedback.created", sse_raw.decode("utf-8"))
+
+    def test_error_idempotency_replay(self) -> None:
+        """Err ingest honors Idempotency-Key: replay returns same id, one record stored."""
+        settings = _make_settings()
+        svc = TestBenchService(settings)
+        admin_hdrs = {"Authorization": f"Bearer {settings.admin_token}"}
+        _, _, created = svc.handle(
+            "POST",
+            "/v1/admin/projects",
+            headers=admin_hdrs,
+            body=b'{"slug":"mibicc","name":"mibicc"}',
+        )
+        token = json.loads(created)["ingest_token"]
+        body = json.dumps(
+            {
+                "project_slug": "mibicc",
+                "error_code": "auth-fail",
+                "message": "login blew up",
+                "severity": "medium",
+            }
+        ).encode()
+        hdrs = {"X-Ingest-Token": token, "Idempotency-Key": "err-1"}
+        first_st, _, first_body = svc.handle("POST", "/v1/errors", headers=hdrs, body=body)
+        replay_st, replay_hdrs, replay_body = svc.handle("POST", "/v1/errors", headers=hdrs, body=body)
+        self.assertEqual(first_st, 201)
+        self.assertEqual(replay_st, 201)
+        self.assertEqual(replay_hdrs.get("X-Idempotent-Replay"), "true")
+        self.assertEqual(json.loads(first_body)["id"], json.loads(replay_body)["id"])
+
+        _, _, summary_raw = svc.handle("GET", "/v1/projects/mibicc/summary")
+        self.assertEqual(json.loads(summary_raw)["total_errors"], 1)
+
+        other = json.dumps(
+            {"project_slug": "mibicc", "error_code": "other", "message": "different"}
+        ).encode()
+        self.assertEqual(svc.handle("POST", "/v1/errors", headers=hdrs, body=other)[0], 409)
+
+    def test_public_summary_is_rate_limited(self) -> None:
+        """Public summary enforces the per-client rate limit (429 over quota)."""
+        settings = _make_settings(rate_limit=2)
+        svc = TestBenchService(settings)
+        admin_hdrs = {"Authorization": f"Bearer {settings.admin_token}"}
+        svc.handle(
+            "POST",
+            "/v1/admin/projects",
+            headers=admin_hdrs,
+            body=b'{"slug":"mibicc","name":"mibicc"}',
+        )
+        hdrs = {"X-Client-ID": "summary-tester"}
+        self.assertEqual(svc.handle("GET", "/v1/projects/mibicc/summary", headers=hdrs)[0], 200)
+        self.assertEqual(svc.handle("GET", "/v1/projects/mibicc/summary", headers=hdrs)[0], 200)
+        self.assertEqual(svc.handle("GET", "/v1/projects/mibicc/summary", headers=hdrs)[0], 429)

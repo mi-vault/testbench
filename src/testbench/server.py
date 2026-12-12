@@ -56,8 +56,10 @@ class _HardenedHandler(BaseHTTPRequestHandler):
             return
 
         body = self.rfile.read(length) if length > 0 else b""
-        hdrs = {k: v for k, v in self.headers.items()}
-        hdrs.setdefault("X-Client-ID", self.client_address[0])
+        # Authoritative identity: drop any client-supplied X-Client-ID so it
+        # cannot be rotated to evade rate limits; use the socket peer.
+        hdrs = {k: v for k, v in self.headers.items() if k.lower() != "x-client-id"}
+        hdrs["X-Client-ID"] = self.client_address[0]
         status, resp_hdrs, resp_body = self._service.handle(method, self.path, hdrs, body)
         self._send_tuple(status, resp_hdrs, resp_body)
 

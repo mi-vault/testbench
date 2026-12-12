@@ -137,3 +137,68 @@ class PhaseOneHardeningTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_rate_limit_identity_ignores_spoofed_client_id(self) -> None:
+        """Rotating fake X-Client-ID headers cannot evade the per-peer rate limit."""
+        settings = Settings(
+            env="production",
+            debug=False,
+            host="127.0.0.1",
+            port=0,
+            admin_token="a" * 40,
+            webhook_secret="w" * 40,
+            api_key_pepper="p" * 40,
+            db_path=":memory:",
+            rate_limit_per_min=3,
+            max_body_bytes=4096,
+        )
+        server = create_http_server(settings)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            create_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/v1/admin/projects",
+                method="POST",
+                headers={
+                    "Authorization": f"Bearer {'a' * 40}",
+                    "Content-Type": "application/json",
+                },
+                data=b'{"slug":"mibicc","name":"mibicc"}',
+            )
+            with urllib.request.urlopen(create_req, timeout=3) as resp:  # noqa: S310
+                token = json.loads(resp.read())["ingest_token"]
+
+            payload = json.dumps(
+                {"project_slug": "mibicc", "satisfaction": 5, "no_issues": True, "liked": True}
+            ).encode()
+            for idx in range(3):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/feedback",
+                    method="POST",
+                    headers={
+                        "X-Ingest-Token": token,
+                        "X-Client-ID": f"fake-{idx}",
+                        "Content-Type": "application/json",
+                    },
+                    data=payload,
+                )
+                with urllib.request.urlopen(req, timeout=3) as resp:  # noqa: S310
+                    self.assertEqual(resp.status, 201)
+
+            spoofed = urllib.request.Request(
+                f"http://127.0.0.1:{port}/v1/feedback",
+                method="POST",
+                headers={
+                    "X-Ingest-Token": token,
+                    "X-Client-ID": "fake-3",
+                    "Content-Type": "application/json",
+                },
+                data=payload,
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(spoofed, timeout=3)  # noqa: S310
+            self.assertEqual(ctx.exception.code, 429)
+        finally:
+            server.shutdown()
+            server.server_close()

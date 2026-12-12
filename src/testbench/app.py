@@ -159,6 +159,13 @@ class TestBenchService:
         slug = sanitize_slug(self._opt_str(data, "project_slug"))
         self._require_ingest_token(headers, slug)
 
+        idem_key = self._header(headers, "Idempotency-Key")
+        payload_hash = hashlib.sha256(body).hexdigest() if idem_key else None
+        if idem_key:
+            cached = self.repo.check_idempotency(f"err:{slug}", idem_key, payload_hash or "")
+            if cached:
+                return self._json(cached[0], cached[1], {"X-Idempotent-Replay": "true"})
+
         error_code = sanitize_slug(self._opt_str(data, "error_code"))
         raw_message = sanitize_text(self._opt_str(data, "message"), max_len=500)
         message = scrub_secrets(raw_message)
@@ -171,6 +178,8 @@ class TestBenchService:
         app_version = sanitize_text(self._opt_str(data, "app_version", "0.0.0"), max_len=32)
 
         res = self.repo.record_error(slug, error_code, message, environment, app_version, severity)
+        if idem_key:
+            self.repo.save_idempotency(f"err:{slug}", idem_key, payload_hash or "", 201, res)
         return self._json(201, res)
 
     @staticmethod
@@ -230,6 +239,9 @@ class TestBenchService:
                 return self._handle_error_ingest(hdrs, body)
 
             if method == "GET" and path.startswith("/v1/projects/") and path.endswith("/summary"):
+                self.rate_limiter.check(
+                    f"summary:{self._header(hdrs, 'X-Client-ID') or 'anon'}"
+                )
                 slug = sanitize_slug(path[len("/v1/projects/") : -len("/summary")])
                 summary = self.repo.get_summary(slug)
                 return self._json(200, asdict(summary))
@@ -340,7 +352,9 @@ def create_fastapi_app(settings: Settings | None = None):
         if request.url.query:
             raw_path = f"{raw_path}?{request.url.query}"
         body = await request.body()
-        status, hdrs, content = svc.handle(request.method, raw_path, dict(request.headers), body)
+        req_hdrs = {k: v for k, v in request.headers.items() if k.lower() != "x-client-id"}
+        req_hdrs["X-Client-ID"] = request.client.host if request.client else "unknown"
+        status, hdrs, content = svc.handle(request.method, raw_path, req_hdrs, body)
         media_type = hdrs.pop("Content-Type", "application/json; charset=utf-8")
         return Response(content=content, status_code=status, headers=hdrs, media_type=media_type)
 
