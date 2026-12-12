@@ -132,7 +132,7 @@ class PhaseOneHardeningTests(unittest.TestCase):
 
             req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/admin/audit", method="GET")
             with self.assertRaises(urllib.error.HTTPError) as ctx:
-                urllib.request.urlopen(req, timeout=3)
+                urllib.request.urlopen(req, timeout=3)  # noqa: S310 -- localhost test server by design
             self.assertEqual(ctx.exception.code, 401)
         finally:
             server.shutdown()

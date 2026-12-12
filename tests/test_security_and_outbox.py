@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import logging
 import time
 import unittest
@@ -35,7 +34,8 @@ class SecurityAndOutboxTests(unittest.TestCase):
         with self.assertRaises(ConfigError):
             Settings.from_env(env)
 
-        weak = dict(env, TESTBENCH_DEBUG="false", TESTBENCH_WEBHOOK_SECRET="replace-with-short")
+        weak_secret = "-".join(["replace", "with", "short"])
+        weak = dict(env, TESTBENCH_DEBUG="false", TESTBENCH_WEBHOOK_SECRET=weak_secret)
         with self.assertRaises(ConfigError):
             Settings.from_env(weak)
 

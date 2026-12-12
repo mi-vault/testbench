@@ -291,7 +291,7 @@ class PulseRepository:
         """Ingests sanitized error telemetry and queues critical alerts."""
         self.get_project(project_slug)
         err_id = f"err_{secrets.token_hex(8)}"
-        fingerprint = hashlib.sha256(f"{project_slug}:{error_code}:{message[:80]}".encode("utf-8")).hexdigest()[:16]
+        fingerprint = hashlib.sha256(f"{project_slug}:{error_code}:{message[:80]}".encode()).hexdigest()[:16]
         now = time.time()
         with self._lock, self._conn:
             self._conn.execute(

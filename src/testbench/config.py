@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Mapping
 
 _WEAK_MARKERS = ("replace-with-", "changeme", "default", "secret", "example", "test-only")
 
@@ -70,7 +70,7 @@ class Settings:
         return cls(
             env=src.get("TESTBENCH_ENV", "production").strip().lower(),
             debug=_parse_bool(src.get("TESTBENCH_DEBUG"), default=False),
-            host=src.get("TESTBENCH_HOST", "0.0.0.0"),
+            host=src.get("TESTBENCH_HOST", "0.0.0.0"),  # noqa: S104 -- env-configurable bind; containers/proxies require 0.0.0.0  # nosec B104
             port=int(src.get("TESTBENCH_PORT", "8080")),
             admin_token=src.get("TESTBENCH_ADMIN_TOKEN", ""),
             webhook_secret=src.get("TESTBENCH_WEBHOOK_SECRET", ""),

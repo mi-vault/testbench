@@ -177,7 +177,8 @@ class TestBenchService:
     def _render_html_report(report: dict[str, object]) -> str:
         """Generates an XSS-escaped HTML testing and user-acclaim summary."""
         metrics = report["metrics"]
-        assert isinstance(metrics, dict)
+        if not isinstance(metrics, dict):
+            raise TypeError("report metrics must be a dict")
         slug = escape_html(str(report["project_slug"]))
         acclaimed_text = "YES" if metrics["user_acclaimed"] else "NO"
 
