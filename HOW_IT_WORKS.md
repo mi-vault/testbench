@@ -61,6 +61,13 @@ dangerous edges filed off:
   is dropped and replaced with the socket peer IP. Rate limiting keys on
   this, so rotating fake headers cannot evade throttling (Step 10/devlog §10)
 
+**Production entrypoint (Step 10a):** the same `TestBenchService` can be
+served by FastAPI via `uvicorn testbench.app:create_fastapi_app --factory`.
+The stdlib server remains the zero-dependency local/dev path; the FastAPI
+app dispatches the synchronous service through `run_in_threadpool` so DB
+work never blocks the event loop, keeps docs/OpenAPI disabled in
+production, and applies the same authoritative client-identity rule.
+
 ## Stage 2: Routing & Auth (`src/testbench/app.py`)
 
 `TestBenchService.handle()` is a small explicit router. The important

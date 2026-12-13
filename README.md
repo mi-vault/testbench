@@ -79,7 +79,8 @@ curl -X POST localhost:8080/v1/feedback \
 - [x] **Step 7:** Outbox, signed webhooks, backoff, and DLQ
 - [x] **Step 8:** Hardening (SSRF/CSRF guards, rate limiting, CI fix, small-issues fix)
 - [x] **Step 9:** Test-run ingest (CI results: suite, pass/fail, duration, commit)
-- [ ] **Step 10:** Production mode (FastAPI + PostgreSQL)
+- [x] **Step 10a:** FastAPI production dispatch (uvicorn, non-blocking)
+- [ ] **Step 10b:** PostgreSQL backend + Alembic migrations
 - [ ] **Step 11:** Scale-out (Redis, worker process, atomic idempotency)
 - [ ] **Step 12:** Dashboard and charts (TypeScript + ECharts)
 - [ ] **Step 13:** Free deployment (Docker Compose + Caddy, Tailscale admin access)

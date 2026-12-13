@@ -517,7 +517,7 @@ class PulseRepository:
                     SELECT id, suite, test_name, status, duration_ms, commit_sha, ci_url, message
                     FROM test_runs
                     WHERE project_slug = ?
-                    ORDER BY created_at DESC
+                    ORDER BY created_at DESC, rowid DESC
                     LIMIT 25
                     """,
                     (project_slug,),

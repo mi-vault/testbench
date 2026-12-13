@@ -408,8 +408,14 @@ class TestBenchService:
 
 
 def create_fastapi_app(settings: Settings | None = None):
-    """Builds optional FastAPI ASGI application wrapping TestBenchService."""
+    """Builds the production FastAPI application wrapping TestBenchService.
+
+    Run with: ``uvicorn testbench.app:create_fastapi_app --factory``
+    The synchronous service (sqlite3) is dispatched via ``run_in_threadpool``
+    so requests never block the ASGI event loop.
+    """
     from fastapi import FastAPI, Request, Response
+    from starlette.concurrency import run_in_threadpool
 
     resolved = settings or Settings.from_env()
     svc = TestBenchService(resolved)
@@ -421,16 +427,30 @@ def create_fastapi_app(settings: Settings | None = None):
         debug=False,
     )
 
-    @app.api_route("/{full_path:path}", methods=["GET", "POST", "PATCH", "DELETE"])
-    async def dispatch(request: Request, full_path: str) -> Response:
+    @app.get("/")
+    async def root() -> Response:
+        status, hdrs, content = await run_in_threadpool(svc.handle, "GET", "/", {}, b"")
+        media_type = hdrs.pop("Content-Type", "application/json; charset=utf-8")
+        return Response(content=content, status_code=status, headers=hdrs, media_type=media_type)
+
+    async def dispatch(full_path: str, request: Request) -> Response:
         raw_path = "/" + full_path.lstrip("/")
         if request.url.query:
             raw_path = f"{raw_path}?{request.url.query}"
         body = await request.body()
         req_hdrs = {k: v for k, v in request.headers.items() if k.lower() != "x-client-id"}
         req_hdrs["X-Client-ID"] = request.client.host if request.client else "unknown"
-        status, hdrs, content = svc.handle(request.method, raw_path, req_hdrs, body)
+        # Synchronous service: keep DB work off the event loop.
+        status, hdrs, content = await run_in_threadpool(
+            svc.handle, request.method, raw_path, req_hdrs, body
+        )
         media_type = hdrs.pop("Content-Type", "application/json; charset=utf-8")
         return Response(content=content, status_code=status, headers=hdrs, media_type=media_type)
+
+    # With `from __future__ import annotations`, FastAPI cannot resolve the
+    # locally imported Request type and treats it as a query param (422).
+    # Pin the real class before registering the route.
+    dispatch.__annotations__["request"] = Request
+    app.api_route("/{full_path:path}", methods=["GET", "POST", "PATCH", "DELETE"])(dispatch)
 
     return app

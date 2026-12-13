@@ -175,3 +175,28 @@ Also folded in from the backlog: **fingerprint normalization**
 with `#`). Edge case recorded: fingerprints for pre-existing stored errors
 were computed the old way, so historical clusters keep their old hashes —
 only new events get normalized ones.
+
+## 12. Step 10a: FastAPI Production Dispatch
+
+The optional FastAPI wrapper (`create_fastapi_app`) had never been exercised
+by a test, and it showed: first run returned `422` on every catch-all route.
+Root cause: with `from __future__ import annotations`, FastAPI resolves the
+`request` parameter's annotation in module globals, where the locally
+imported `Request` class does not exist — so `request` was treated as a
+required query parameter. Fix: pin the real class into
+`dispatch.__annotations__` before registering the route (with a comment
+explaining why, so nobody "cleans it up" back into the bug).
+
+Also in this slice: the synchronous service now runs via
+`run_in_threadpool` (previously it blocked the ASGI event loop on every
+request), an explicit `GET /` route delegates to the same service router
+for transport-consistent behaviour, and production keeps `/docs` disabled.
+The new tests skip cleanly when the `api` extra is absent, so the
+zero-dependency local path (`test.ps1`/`test.sh`) stays green everywhere;
+with FastAPI installed they cover routes, guards, and concurrent dispatch.
+
+Split decision: the PostgreSQL repository + Alembic migrations are Step
+10b, a separate verified slice — a second storage backend deserves its own
+integration-tested step, not a ride-along in this diff. Also fixed in
+passing: recent test-run ordering gained a `rowid DESC` tiebreak, since
+equal `created_at` ticks (coarse clocks) made "latest first" flaky.
