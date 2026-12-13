@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import secrets
 import sqlite3
 import threading
@@ -17,6 +18,36 @@ class NotFoundError(KeyError):
 
 class ConflictError(ValueError):
     """Raised on duplicate project registration, idempotency conflict, or stale optimistic lock."""
+
+
+_QUOTED_RE = re.compile(r"'[^']*'|\"[^\"]*\"")
+_HEX_RE = re.compile(r"0x[0-9a-f]+")
+_LONG_ID_RE = re.compile(r"\b[0-9a-f]{8,}-[0-9a-f-]{8,}\b|\b[0-9a-f]{16,}\b")
+_NUMERIC_RE = re.compile(r"\b\d+(?:\.\d+)+|\b\d+\b")
+_NON_WORD_RE = re.compile(r"[^a-z0-9#]+")
+
+
+def normalize_for_fingerprint(message: str) -> str:
+    """Normalizes an error message so volatile values don't split clusters.
+
+    Numbers, hex addresses, UUID/long IDs, version strings, and quoted
+    payloads are replaced with ``#`` before hashing; the remaining words
+    identify the *shape* of the error. This keeps "user 123 failed" and
+    "user 987 failed" in one cluster.
+    """
+    text = _QUOTED_RE.sub(" # ", message.lower())
+    text = _HEX_RE.sub(" # ", text)
+    text = _LONG_ID_RE.sub(" # ", text)
+    text = _NUMERIC_RE.sub(" # ", text)
+    text = _NON_WORD_RE.sub(" ", text)
+    return " ".join(text.split())[:160]
+
+
+def error_fingerprint(project_slug: str, error_code: str, message: str) -> str:
+    """Computes a stable 16-hex-char cluster fingerprint for an error event."""
+    normalized = normalize_for_fingerprint(message)
+    raw = f"{project_slug}:{error_code}:{normalized}"
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
 @dataclass(frozen=True)
@@ -134,6 +165,20 @@ class PulseRepository:
                     severity TEXT NOT NULL,
                     created_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS test_runs (
+                    id TEXT PRIMARY KEY,
+                    project_slug TEXT NOT NULL,
+                    suite TEXT NOT NULL,
+                    test_name TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    duration_ms INTEGER NOT NULL,
+                    commit_sha TEXT NOT NULL,
+                    ci_url TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_testruns_proj_created ON test_runs(project_slug, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_testruns_proj_status ON test_runs(project_slug, status);
                 CREATE TABLE IF NOT EXISTS idempotency_keys (
                     scope_key TEXT PRIMARY KEY,
                     payload_hash TEXT NOT NULL,
@@ -291,7 +336,7 @@ class PulseRepository:
         """Ingests sanitized error telemetry and queues critical alerts."""
         self.get_project(project_slug)
         err_id = f"err_{secrets.token_hex(8)}"
-        fingerprint = hashlib.sha256(f"{project_slug}:{error_code}:{message[:80]}".encode()).hexdigest()[:16]
+        fingerprint = error_fingerprint(project_slug, error_code, message)
         now = time.time()
         with self._lock, self._conn:
             self._conn.execute(
@@ -317,6 +362,51 @@ class PulseRepository:
                 )
         self.cache.invalidate(project_slug)
         return {"id": err_id, "fingerprint": fingerprint, "severity": severity}
+
+    def record_test_run(
+        self,
+        project_slug: str,
+        suite: str,
+        test_name: str,
+        status: str,
+        duration_ms: int,
+        commit_sha: str,
+        ci_url: str,
+        message: str,
+    ) -> dict[str, object]:
+        """Stores one CI/test result; failed/error runs enqueue a test.failed alert."""
+        self.get_project(project_slug)
+        run_id = f"tr_{secrets.token_hex(8)}"
+        now = time.time()
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO test_runs(id, project_slug, suite, test_name, status, duration_ms, commit_sha, ci_url, message, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (run_id, project_slug, suite, test_name, status, duration_ms, commit_sha, ci_url, message, now),
+            )
+            if status in ("failed", "error"):
+                payload = json.dumps(
+                    {
+                        "id": run_id,
+                        "project_slug": project_slug,
+                        "suite": suite,
+                        "test_name": test_name,
+                        "status": status,
+                        "commit_sha": commit_sha,
+                    }
+                )
+                self._conn.execute(
+                    "INSERT INTO outbox_events(id, topic, payload_json, attempts, max_attempts, status, next_retry_at, created_at) "
+                    "VALUES (?, 'test.failed', ?, 0, 3, 'pending', ?, ?)",
+                    (f"evt_{secrets.token_hex(8)}", payload, now, now),
+                )
+        return {
+            "id": run_id,
+            "project_slug": project_slug,
+            "suite": suite,
+            "test_name": test_name,
+            "status": status,
+        }
 
     def get_summary(self, project_slug: str) -> ProjectSummary:
         """Computes indexed single-pass summary metrics with TTL caching."""
@@ -406,6 +496,33 @@ class PulseRepository:
                     (project_slug,),
                 ).fetchall()
             ]
+            test_row = self._conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total,
+                    COALESCE(SUM(CASE WHEN status = 'passed' THEN 1 ELSE 0 END), 0) AS passed,
+                    COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed,
+                    COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0) AS errors,
+                    COALESCE(SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END), 0) AS skipped,
+                    COALESCE(AVG(duration_ms), 0.0) AS avg_duration_ms
+                FROM test_runs
+                WHERE project_slug = ?
+                """,
+                (project_slug,),
+            ).fetchone()
+            recent_runs = [
+                dict(r)
+                for r in self._conn.execute(
+                    """
+                    SELECT id, suite, test_name, status, duration_ms, commit_sha, ci_url, message
+                    FROM test_runs
+                    WHERE project_slug = ?
+                    ORDER BY created_at DESC
+                    LIMIT 25
+                    """,
+                    (project_slug,),
+                ).fetchall()
+            ]
 
         return {
             "project_slug": summary.project_slug,
@@ -423,6 +540,21 @@ class PulseRepository:
             "error_clusters": clusters,
             "recent_feedback": recent_fb,
             "postmortems": postmortems,
+            "test_summary": {
+                "total_runs": int(test_row["total"]),
+                "passed": int(test_row["passed"]),
+                "failed": int(test_row["failed"]),
+                "errors": int(test_row["errors"]),
+                "skipped": int(test_row["skipped"]),
+                "pass_rate_pct": round(
+                    (int(test_row["passed"]) / max(1, int(test_row["total"]) - int(test_row["skipped"]))) * 100.0,
+                    2,
+                )
+                if int(test_row["total"]) - int(test_row["skipped"]) > 0
+                else 0.0,
+                "avg_duration_ms": round(float(test_row["avg_duration_ms"]), 2),
+            },
+            "recent_test_runs": recent_runs,
         }
 
     def create_postmortem(

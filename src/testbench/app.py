@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import asdict
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlparse
 
 from testbench.config import Settings
 from testbench.security import (
@@ -27,6 +27,7 @@ from testbench.storage import ConflictError, NotFoundError, PulseRepository
 _ALLOWED_FEEDBACK_STATUSES = {"new", "acknowledged", "resolved", "wontfix"}
 _ALLOWED_ENVIRONMENTS = {"production", "staging", "development"}
 _ALLOWED_SEVERITIES = {"low", "medium", "high", "critical"}
+_ALLOWED_TEST_STATUSES = {"passed", "failed", "error", "skipped"}
 
 
 class TestBenchService:
@@ -182,6 +183,58 @@ class TestBenchService:
             self.repo.save_idempotency(f"err:{slug}", idem_key, payload_hash or "", 201, res)
         return self._json(201, res)
 
+    def _handle_test_run_submit(self, headers: dict[str, str], body: bytes) -> tuple[int, dict[str, str], bytes]:
+        """Validates and records one CI/test result; failures alert via outbox."""
+        client_id = self._header(headers, "X-Client-ID") or "anon"
+        self.rate_limiter.check(f"tests:{client_id}")
+
+        data = self._parse_json_object(headers, body)
+        slug = sanitize_slug(self._opt_str(data, "project_slug"))
+        self._require_ingest_token(headers, slug)
+
+        idem_key = self._header(headers, "Idempotency-Key")
+        payload_hash = hashlib.sha256(body).hexdigest() if idem_key else None
+        if idem_key:
+            cached = self.repo.check_idempotency(f"tr:{slug}", idem_key, payload_hash or "")
+            if cached:
+                return self._json(cached[0], cached[1], {"X-Idempotent-Replay": "true"})
+
+        suite = sanitize_text(self._opt_str(data, "suite"), max_len=100)
+        test_name = sanitize_text(self._opt_str(data, "test_name"), max_len=300)
+        status = self._opt_str(data, "status").strip().lower()
+        if status not in _ALLOWED_TEST_STATUSES:
+            raise InputError("status must be one of passed, failed, error, skipped")
+
+        raw_duration = data.get("duration_ms")
+        if (
+            isinstance(raw_duration, bool)
+            or not isinstance(raw_duration, int)
+            or not 0 <= raw_duration <= 86_400_000
+        ):
+            raise InputError("duration_ms must be an integer between 0 and 86400000")
+
+        commit_sha = sanitize_text(
+            self._opt_str(data, "commit_sha", ""), max_len=64, allow_empty=True
+        )
+        ci_url = sanitize_text(
+            self._opt_str(data, "ci_url", ""), max_len=500, allow_empty=True
+        )
+        if ci_url:
+            parsed = urlparse(ci_url)
+            if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                raise InputError("ci_url must be a valid http(s) URL")
+            ci_url = scrub_secrets(ci_url)
+        message = scrub_secrets(
+            sanitize_text(self._opt_str(data, "message", ""), max_len=2000, allow_empty=True)
+        )
+
+        res = self.repo.record_test_run(
+            slug, suite, test_name, status, raw_duration, commit_sha, ci_url, message
+        )
+        if idem_key:
+            self.repo.save_idempotency(f"tr:{slug}", idem_key, payload_hash or "", 201, res)
+        return self._json(201, res)
+
     @staticmethod
     def _render_html_report(report: dict[str, object]) -> str:
         """Generates an XSS-escaped HTML testing and user-acclaim summary."""
@@ -190,6 +243,9 @@ class TestBenchService:
             raise TypeError("report metrics must be a dict")
         slug = escape_html(str(report["project_slug"]))
         acclaimed_text = "YES" if metrics["user_acclaimed"] else "NO"
+        test_summary = report.get("test_summary")
+        if not isinstance(test_summary, dict):
+            test_summary = {}
 
         rows = []
         for fb in report["recent_feedback"]:  # type: ignore[attr-defined]
@@ -203,6 +259,18 @@ class TestBenchService:
                 "</tr>"
             )
 
+        test_rows = []
+        for run in report.get("recent_test_runs") or []:  # type: ignore[attr-defined]
+            test_rows.append(
+                "<tr>"
+                f"<td>{escape_html(str(run['suite']))}</td>"
+                f"<td>{escape_html(str(run['test_name']))}</td>"
+                f"<td>{escape_html(str(run['status']))}</td>"
+                f"<td>{escape_html(str(run['duration_ms']))}</td>"
+                f"<td>{escape_html(str(run['commit_sha']))}</td>"
+                "</tr>"
+            )
+
         return (
             "<!doctype html><html><head><meta charset=\"utf-8\">"
             f"<title>TestBench Report - {slug}</title></head><body>"
@@ -211,8 +279,12 @@ class TestBenchService:
             f"Issue-Free: {metrics['issue_free_pct']}% | "
             f"Avg Satisfaction: {metrics['avg_satisfaction']} | "
             f"Liked: {metrics['likes_count']} ({metrics['like_rate_pct']}%) | "
-            f"User Acclaimed: {acclaimed_text}</p>"
+            f"User Acclaimed: {acclaimed_text} | "
+            f"Tests: {test_summary.get('passed', 0)}/{test_summary.get('total_runs', 0)} passed "
+            f"({test_summary.get('pass_rate_pct', 0.0)}%)</p>"
             f"<table><tbody>{''.join(rows)}</tbody></table>"
+            f"<h2>Recent Test Runs</h2>"
+            f"<table><tbody>{''.join(test_rows)}</tbody></table>"
             "</body></html>"
         )
 
@@ -237,6 +309,9 @@ class TestBenchService:
 
             if method == "POST" and path == "/v1/errors":
                 return self._handle_error_ingest(hdrs, body)
+
+            if method == "POST" and path == "/v1/test-runs":
+                return self._handle_test_run_submit(hdrs, body)
 
             if method == "GET" and path.startswith("/v1/projects/") and path.endswith("/summary"):
                 self.rate_limiter.check(

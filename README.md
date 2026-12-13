@@ -56,6 +56,7 @@ curl -X POST localhost:8080/v1/feedback \
 | Public | `GET` | `/health` | Readiness check |
 | Public | `POST` | `/v1/feedback` | Submit feedback |
 | Public | `POST` | `/v1/errors` | Submit error telemetry |
+| Public | `POST` | `/v1/test-runs` | Report one CI/test result |
 | Public | `GET` | `/v1/projects/{slug}/summary` | Public acclaim stats (aggregates only) |
 | Admin | `POST` | `/v1/admin/projects` | Register project, issue ingest token |
 | Admin | `POST` | `/v1/admin/projects/{slug}/rotate-token` | Rotate ingest token |
@@ -77,7 +78,7 @@ curl -X POST localhost:8080/v1/feedback \
 - [x] **Step 6:** Triage (optimistic locking), postmortems, audit log
 - [x] **Step 7:** Outbox, signed webhooks, backoff, and DLQ
 - [x] **Step 8:** Hardening (SSRF/CSRF guards, rate limiting, CI fix, small-issues fix)
-- [ ] **Step 9:** Test-run ingest (CI results: suite, pass/fail, duration, commit)
+- [x] **Step 9:** Test-run ingest (CI results: suite, pass/fail, duration, commit)
 - [ ] **Step 10:** Production mode (FastAPI + PostgreSQL)
 - [ ] **Step 11:** Scale-out (Redis, worker process, atomic idempotency)
 - [ ] **Step 12:** Dashboard and charts (TypeScript + ECharts)

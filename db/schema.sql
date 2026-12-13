@@ -41,6 +41,22 @@ CREATE TABLE error_events (
 CREATE INDEX idx_errors_project_fingerprint ON error_events(project_slug, fingerprint);
 CREATE INDEX idx_errors_project_created ON error_events(project_slug, created_at DESC);
 
+CREATE TABLE test_runs (
+    id TEXT PRIMARY KEY,
+    project_slug TEXT NOT NULL REFERENCES projects(slug),
+    suite TEXT NOT NULL,
+    test_name TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('passed', 'failed', 'error', 'skipped')),
+    duration_ms INTEGER NOT NULL CHECK (duration_ms >= 0),
+    commit_sha TEXT NOT NULL,
+    ci_url TEXT NOT NULL,
+    message TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX idx_testruns_project_created ON test_runs(project_slug, created_at DESC);
+CREATE INDEX idx_testruns_project_status ON test_runs(project_slug, status);
+
 CREATE TABLE outbox_events (
     id TEXT PRIMARY KEY,
     topic TEXT NOT NULL,

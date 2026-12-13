@@ -149,3 +149,29 @@ Three scoped fixes, one test each:
    `X-Client-ID` and use the socket peer. Trade-off noted: behind a reverse
    proxy all clients share the proxy's bucket until a trusted-proxy option
    lands (roadmap, Step 11).
+
+## 11. Step 9: Test-Run Ingest & Fingerprint Normalization
+
+Goal: let `mibicc`'s `test.sh` and any CI report *test results*, not just
+runtime feedback — `POST /v1/test-runs` with per-project ingest token,
+mirroring the feedback/errors pattern exactly (rate-limit bucket `tests:`,
+strict types, `Idempotency-Key` replay under `tr:{slug}` scope).
+
+Validation decisions: `status` is an allowlist
+(`passed|failed|error|skipped`, case-insensitive); `duration_ms` must be a
+real int (booleans rejected) in `0..86400000`; `suite`/`test_name` are
+length-capped sanitized text; `commit_sha`/`ci_url` optional for local
+runs, but a provided `ci_url` must be http(s) and is secret-scrubbed;
+failure `message` is secret-scrubbed like error messages.
+
+Storage: new `test_runs` table (SQLite + PostgreSQL mirror with CHECK
+constraints). Failed/error runs insert a `test.failed` outbox row in the
+same transaction. Admin report gains `test_summary` — pass rate defined as
+`passed / (total − skipped)` so skipped tests neither inflate nor deflate
+it — plus `recent_test_runs`, rendered as a second escaped table in HTML.
+
+Also folded in from the backlog: **fingerprint normalization**
+(`normalize_for_fingerprint` replaces numbers/hex/long-IDs/quoted strings
+with `#`). Edge case recorded: fingerprints for pre-existing stored errors
+were computed the old way, so historical clusters keep their old hashes —
+only new events get normalized ones.

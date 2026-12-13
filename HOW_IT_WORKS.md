@@ -97,7 +97,7 @@ Untrusted input is treated strictly — types are never coerced:
 - **SSRF guard:** project webhook URLs must be `https://`, carry no embedded
   credentials, and literal private/loopback/link-local IPs are rejected
 - **Rate limiting:** a sliding-window limiter (per-minute) with separate
-  buckets per route class — `fb:`, `err:`, `summary:`, `admin:` — keyed by
+  buckets per route class — `fb:`, `err:`, `tests:`, `summary:`, `admin:` — keyed by
   the authoritative client identity from Stage 1
 
 ## Stage 4: Storage (`src/testbench/storage.py`)
@@ -105,8 +105,8 @@ Untrusted input is treated strictly — types are never coerced:
 One SQLite connection guarded by a `threading.Lock` (the zero-dependency
 local runtime; `db/schema.sql` is the PostgreSQL mirror, including the
 idempotency table). Tables: `projects`, `feedback_entries`, `error_events`,
-`outbox_events`, `postmortems`, `idempotency_keys`, `audit_logs` — all
-indexed by `(project_slug, created_at)`-style composite keys.
+`test_runs`, `outbox_events`, `postmortems`, `idempotency_keys`, `audit_logs`
+— all indexed by `(project_slug, created_at)`-style composite keys.
 
 Two transactional patterns matter:
 
@@ -114,7 +114,7 @@ Two transactional patterns matter:
    feedback row *and* a `feedback.created` outbox row atomically; high/
    critical errors likewise insert an `error.alert` outbox row. The alert can
    never be lost between "recorded" and "notified".
-2. **Idempotency-Key replay.** Feedback and errors accept an
+2. **Idempotency-Key replay.** Feedback, errors, and test runs accept an
    `Idempotency-Key`; the first response is snapshotted and replayed
    (`X-Idempotent-Replay: true`) for retries, while reusing a key with a
    different payload is a `409`.
@@ -126,9 +126,19 @@ rows into Python): totals, issue-free count, likes, satisfied count
 badge is `total >= 5 and avg_satisfaction >= 4.2 and issue_free_pct >= 80`.
 
 **Error clustering:** each error gets a fingerprint
-`sha256("{slug}:{code}:{message[:80]}")[:16]`; the admin report groups by
-`(fingerprint, error_code, severity)` so repeated occurrences of the same
-bug collapse into one cluster with an occurrence count.
+`sha256("{slug}:{code}:{normalized}")[:16]`, where normalization replaces
+numbers, hex addresses, long IDs, versions, and quoted payloads with `#`
+(`normalize_for_fingerprint`) — so the same bug with different user ids
+still clusters together. The admin report groups by
+`(fingerprint, error_code, severity)` with an occurrence count.
+
+**Test runs (Step 9):** CI scripts report individual results to
+`POST /v1/test-runs` (`suite`, `test_name`, `status`
+passed/failed/error/skipped, `duration_ms`, optional `commit_sha`/`ci_url`/
+`message`). Failed/error runs enqueue a `test.failed` outbox alert in the
+same transaction. The admin report aggregates `test_summary` (totals by
+status; pass rate excludes skipped from the denominator) and lists recent
+runs; the HTML export renders them as a second escaped table.
 
 **Triage concurrency:** feedback carries a `version` column. Updates are
 `UPDATE … WHERE id = ? AND version = ?` (optimistic locking) — a stale
@@ -189,3 +199,4 @@ curl -X PATCH $BASE/v1/admin/feedback/fb_… \
 | `tests/test_feedback_and_reports.py` | End-to-end workflow, admin isolation, acclaim metrics, idempotent replay (feedback + errors), summary rate limit, XSS-safe HTML, SSE |
 | `tests/test_hardening.py` | SSRF/CSRF/type-coercion guards, body limits, token rotation, secret scrubbing, audit log, live HTTP server, spoof-proof rate-limit identity |
 | `tests/test_security_and_outbox.py` | Fail-closed config, sanitization/XSS/redaction, webhook HMAC, rate limiter, outbox backoff/DLQ/replay, optimistic locking |
+| `tests/test_test_runs.py` | Test-run ingest/idempotency/validation, test-summary aggregates, fingerprint-normalization clustering |
