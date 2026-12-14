@@ -9,6 +9,7 @@ import threading
 import time
 from dataclasses import dataclass
 
+from testbench.config import Settings
 from testbench.security import hash_token
 
 
@@ -655,3 +656,20 @@ class PulseRepository:
                 (limit,),
             ).fetchall()
         return [dict(r) for r in rows]
+
+
+def create_repository(settings: Settings) -> PulseRepository:
+    """Selects the storage backend: PostgreSQL via database_url, else SQLite."""
+    if settings.database_url:
+        from testbench.storage_pg import PostgresPulseRepository
+
+        return PostgresPulseRepository(
+            settings.database_url,
+            settings.api_key_pepper,
+            cache_ttl_seconds=settings.cache_ttl_seconds,
+        )
+    return PulseRepository(
+        settings.db_path,
+        settings.api_key_pepper,
+        cache_ttl_seconds=settings.cache_ttl_seconds,
+    )

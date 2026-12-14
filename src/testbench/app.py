@@ -22,7 +22,7 @@ from testbench.security import (
     verify_admin_bearer,
     verify_hashed_token,
 )
-from testbench.storage import ConflictError, NotFoundError, PulseRepository
+from testbench.storage import ConflictError, NotFoundError, PulseRepository, create_repository
 
 _ALLOWED_FEEDBACK_STATUSES = {"new", "acknowledged", "resolved", "wontfix"}
 _ALLOWED_ENVIRONMENTS = {"production", "staging", "development"}
@@ -35,11 +35,7 @@ class TestBenchService:
 
     def __init__(self, settings: Settings, repo: PulseRepository | None = None) -> None:
         self.settings = settings
-        self.repo = repo or PulseRepository(
-            settings.db_path,
-            settings.api_key_pepper,
-            cache_ttl_seconds=settings.cache_ttl_seconds,
-        )
+        self.repo = repo or create_repository(settings)
         self.rate_limiter = SlidingWindowRateLimiter(settings.rate_limit_per_min)
 
     @staticmethod

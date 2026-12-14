@@ -81,6 +81,13 @@ CREATE TABLE postmortems (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE idempotency_keys (
+    scope_key TEXT PRIMARY KEY,
+    payload_hash TEXT NOT NULL,
+    status_code INTEGER NOT NULL,
+    response_json TEXT NOT NULL
+);
+
 CREATE TABLE audit_logs (
     id TEXT PRIMARY KEY,
     actor TEXT NOT NULL,

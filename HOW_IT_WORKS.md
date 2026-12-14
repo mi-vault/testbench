@@ -152,6 +152,15 @@ runs; the HTML export renders them as a second escaped table.
 version is a `409`, so two maintainers can never silently overwrite each
 other's triage decisions.
 
+**PostgreSQL backend (Step 10b):** setting `TESTBENCH_DATABASE_URL` selects
+`PostgresPulseRepository` (`src/testbench/storage_pg.py`) via
+`create_repository()` — same public interface, psycopg with dict rows,
+autocommit plus explicit transactions for multi-statement writes, booleans
+and `TIMESTAMPTZ` defaults native to PostgreSQL. Its schema initializes
+idempotently on a fresh database; managed deployments use the canonical
+Alembic baseline in `migrations/` (`alembic upgrade head`, URL from
+`TESTBENCH_DATABASE_URL`) instead. No URL set → SQLite, unchanged.
+
 ## Stage 5: Outbox & Alerts (`src/testbench/outbox.py`)
 
 `OutboxDispatcher.process_due()` drains pending outbox rows:

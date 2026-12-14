@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
 _WEAK_MARKERS = ("replace-with-", "changeme", "default", "secret", "example", "test-only")
 
@@ -44,6 +45,7 @@ class Settings:
     webhook_secret: str
     api_key_pepper: str
     db_path: str = ":memory:"
+    database_url: str = ""
     rate_limit_per_min: int = 30
     cache_ttl_seconds: float = 5.0
     max_body_bytes: int = 65536
@@ -53,6 +55,10 @@ class Settings:
             raise ConfigError("TESTBENCH_ENV must be production, staging, or development")
         if self.env == "production" and self.debug:
             raise ConfigError("TESTBENCH_DEBUG must be false in production")
+        if self.database_url:
+            parsed = urlparse(self.database_url)
+            if parsed.scheme not in ("postgres", "postgresql") or not parsed.netloc:
+                raise ConfigError("TESTBENCH_DATABASE_URL must be a postgresql:// URL")
         if self.rate_limit_per_min <= 0 or self.max_body_bytes <= 0:
             raise ConfigError("Limits must be positive integers")
         for key_name, secret in (
@@ -76,6 +82,7 @@ class Settings:
             webhook_secret=src.get("TESTBENCH_WEBHOOK_SECRET", ""),
             api_key_pepper=src.get("TESTBENCH_API_KEY_PEPPER", ""),
             db_path=src.get("TESTBENCH_DB_PATH", ":memory:"),
+            database_url=src.get("TESTBENCH_DATABASE_URL", "").strip(),
             rate_limit_per_min=int(src.get("TESTBENCH_RATE_LIMIT_PER_MIN", "30")),
             cache_ttl_seconds=float(src.get("TESTBENCH_CACHE_TTL_SECONDS", "5.0")),
             max_body_bytes=int(src.get("TESTBENCH_MAX_BODY_BYTES", "65536")),

@@ -200,3 +200,30 @@ Split decision: the PostgreSQL repository + Alembic migrations are Step
 integration-tested step, not a ride-along in this diff. Also fixed in
 passing: recent test-run ordering gained a `rowid DESC` tiebreak, since
 equal `created_at` ticks (coarse clocks) made "latest first" flaky.
+
+## 13. Step 10b: PostgreSQL Backend + Alembic Baseline
+
+`storage_pg.PostgresPulseRepository` mirrors the SQLite repository's public
+interface method-for-method (the app layer cannot tell which backend it is
+talking to), selected by `TESTBENCH_DATABASE_URL` through
+`create_repository()` in `storage.py`; the import is lazy so stdlib-only
+environments never need psycopg installed.
+
+PostgreSQL-specific adaptations worth recording: boolean columns take real
+bools (SQLite used ints), `SUM(boolean)` is invalid SQL so aggregates use
+`CASE WHEN`, `INSERT OR REPLACE` becomes `ON CONFLICT … DO UPDATE`,
+`created_at` uses `DEFAULT NOW()` instead of passed epochs (outbox
+`next_retry_at` stays a double-precision epoch in both schemas), and
+`datetime` values are converted back to epoch floats at the row boundary
+so admin JSON stays serializable. Connection model: one lock-guarded
+autocommit connection with explicit `transaction()` blocks for
+multi-statement writes — pooling is a scale-out concern (Step 11), not
+this step.
+
+Alembic baseline (`migrations/versions/0001_initial.py`) is a
+self-contained snapshot of `db/schema.sql` plus the `idempotency_keys`
+table the reference schema was missing; the repository's idempotent
+`CREATE TABLE IF NOT EXISTS` bootstrap remains for fresh dev databases.
+Verified against a real local PostgreSQL 16 cluster via the gated
+integration test in `tests/test_postgres_repo.py`
+(`TESTBENCH_TEST_DATABASE_URL`), which skips cleanly without one.
