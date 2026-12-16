@@ -2,17 +2,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from dataclasses import asdict
 from urllib.parse import parse_qs, urlparse
 
 from testbench.config import Settings
+from testbench.scale import AtomicIdempotencyStore, RateLimiter, create_idempotency_store, create_rate_limiter
 from testbench.security import (
     SECURITY_HEADERS,
     AuthError,
     InputError,
     PayloadTooLargeError,
     RateLimitError,
-    SlidingWindowRateLimiter,
     UnsupportedMediaError,
     escape_html,
     sanitize_slug,
@@ -33,10 +34,40 @@ _ALLOWED_TEST_STATUSES = {"passed", "failed", "error", "skipped"}
 class TestBenchService:
     """HTTP router enforcing public form sanitization, strict admin guards, caching, and exports."""
 
-    def __init__(self, settings: Settings, repo: PulseRepository | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        repo: PulseRepository | None = None,
+        rate_limiter: RateLimiter | None = None,
+        idempotency: AtomicIdempotencyStore | None = None,
+    ) -> None:
         self.settings = settings
         self.repo = repo or create_repository(settings)
-        self.rate_limiter = SlidingWindowRateLimiter(settings.rate_limit_per_min)
+        self.rate_limiter = rate_limiter or create_rate_limiter(settings)
+        self.idempotency = idempotency or create_idempotency_store(settings, self.repo)
+
+    def _run_idempotent(
+        self,
+        scope: str,
+        headers: dict[str, str],
+        body: bytes,
+        fn: Callable[[], dict[str, object]],
+    ) -> tuple[int, dict[str, str], bytes]:
+        """Executes an ingest mutation with atomic idempotency claim/complete/release."""
+        idem_key = self._header(headers, "Idempotency-Key")
+        if not idem_key:
+            return self._json(201, fn())
+        payload_hash = hashlib.sha256(body).hexdigest()
+        cached = self.idempotency.claim(scope, idem_key, payload_hash)
+        if cached is not None:
+            return self._json(cached[0], cached[1], {"X-Idempotent-Replay": "true"})
+        try:
+            res = fn()
+        except Exception:
+            self.idempotency.release(scope, idem_key)
+            raise
+        self.idempotency.complete(scope, idem_key, payload_hash, 201, res)
+        return self._json(201, res)
 
     @staticmethod
     def _header(headers: dict[str, str], target: str) -> str | None:
@@ -126,13 +157,6 @@ class TestBenchService:
         slug = sanitize_slug(self._opt_str(data, "project_slug"))
         self._require_ingest_token(headers, slug)
 
-        idem_key = self._header(headers, "Idempotency-Key")
-        payload_hash = hashlib.sha256(body).hexdigest()
-        if idem_key:
-            cached = self.repo.check_idempotency(f"fb:{slug}", idem_key, payload_hash)
-            if cached:
-                return self._json(cached[0], cached[1], {"X-Idempotent-Replay": "true"})
-
         raw_sat = data.get("satisfaction")
         if isinstance(raw_sat, bool) or not isinstance(raw_sat, int) or not 1 <= raw_sat <= 5:
             raise InputError("satisfaction must be an integer between 1 and 5")
@@ -142,10 +166,12 @@ class TestBenchService:
         comment = sanitize_text(self._opt_str(data, "comment", ""), max_len=1000, allow_empty=True)
         app_version = sanitize_text(self._opt_str(data, "app_version", "0.0.0"), max_len=32)
 
-        res = self.repo.record_feedback(slug, raw_sat, no_issues, liked, comment, app_version)
-        if idem_key:
-            self.repo.save_idempotency(f"fb:{slug}", idem_key, payload_hash, 201, res)
-        return self._json(201, res)
+        return self._run_idempotent(
+            f"fb:{slug}",
+            headers,
+            body,
+            lambda: self.repo.record_feedback(slug, raw_sat, no_issues, liked, comment, app_version),
+        )
 
     def _handle_error_ingest(self, headers: dict[str, str], body: bytes) -> tuple[int, dict[str, str], bytes]:
         """Sanitizes, scrubs secrets from, and records application error events."""
@@ -155,13 +181,6 @@ class TestBenchService:
         data = self._parse_json_object(headers, body)
         slug = sanitize_slug(self._opt_str(data, "project_slug"))
         self._require_ingest_token(headers, slug)
-
-        idem_key = self._header(headers, "Idempotency-Key")
-        payload_hash = hashlib.sha256(body).hexdigest() if idem_key else None
-        if idem_key:
-            cached = self.repo.check_idempotency(f"err:{slug}", idem_key, payload_hash or "")
-            if cached:
-                return self._json(cached[0], cached[1], {"X-Idempotent-Replay": "true"})
 
         error_code = sanitize_slug(self._opt_str(data, "error_code"))
         raw_message = sanitize_text(self._opt_str(data, "message"), max_len=500)
@@ -174,10 +193,12 @@ class TestBenchService:
             raise InputError("Invalid severity")
         app_version = sanitize_text(self._opt_str(data, "app_version", "0.0.0"), max_len=32)
 
-        res = self.repo.record_error(slug, error_code, message, environment, app_version, severity)
-        if idem_key:
-            self.repo.save_idempotency(f"err:{slug}", idem_key, payload_hash or "", 201, res)
-        return self._json(201, res)
+        return self._run_idempotent(
+            f"err:{slug}",
+            headers,
+            body,
+            lambda: self.repo.record_error(slug, error_code, message, environment, app_version, severity),
+        )
 
     def _handle_test_run_submit(self, headers: dict[str, str], body: bytes) -> tuple[int, dict[str, str], bytes]:
         """Validates and records one CI/test result; failures alert via outbox."""
@@ -187,13 +208,6 @@ class TestBenchService:
         data = self._parse_json_object(headers, body)
         slug = sanitize_slug(self._opt_str(data, "project_slug"))
         self._require_ingest_token(headers, slug)
-
-        idem_key = self._header(headers, "Idempotency-Key")
-        payload_hash = hashlib.sha256(body).hexdigest() if idem_key else None
-        if idem_key:
-            cached = self.repo.check_idempotency(f"tr:{slug}", idem_key, payload_hash or "")
-            if cached:
-                return self._json(cached[0], cached[1], {"X-Idempotent-Replay": "true"})
 
         suite = sanitize_text(self._opt_str(data, "suite"), max_len=100)
         test_name = sanitize_text(self._opt_str(data, "test_name"), max_len=300)
@@ -224,12 +238,14 @@ class TestBenchService:
             sanitize_text(self._opt_str(data, "message", ""), max_len=2000, allow_empty=True)
         )
 
-        res = self.repo.record_test_run(
-            slug, suite, test_name, status, raw_duration, commit_sha, ci_url, message
+        return self._run_idempotent(
+            f"tr:{slug}",
+            headers,
+            body,
+            lambda: self.repo.record_test_run(
+                slug, suite, test_name, status, raw_duration, commit_sha, ci_url, message
+            ),
         )
-        if idem_key:
-            self.repo.save_idempotency(f"tr:{slug}", idem_key, payload_hash or "", 201, res)
-        return self._json(201, res)
 
     @staticmethod
     def _render_html_report(report: dict[str, object]) -> str:

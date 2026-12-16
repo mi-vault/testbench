@@ -81,7 +81,7 @@ curl -X POST localhost:8080/v1/feedback \
 - [x] **Step 9:** Test-run ingest (CI results: suite, pass/fail, duration, commit)
 - [x] **Step 10a:** FastAPI production dispatch (uvicorn, non-blocking)
 - [x] **Step 10b:** PostgreSQL backend + Alembic migrations
-- [ ] **Step 11:** Scale-out (Redis, worker process, atomic idempotency)
+- [x] **Step 11:** Scale-out (Redis, worker process, atomic idempotency)
 - [ ] **Step 12:** Dashboard and charts (TypeScript + ECharts)
 - [ ] **Step 13:** Free deployment (Docker Compose + Caddy, Tailscale admin access)
 - [ ] **Step 14:** Load testing; Go ingest gateway only if measured traffic demands it
