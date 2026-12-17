@@ -59,7 +59,13 @@ dangerous edges filed off:
   `sys_version`, suppressed request logging
 - **Authoritative client identity:** any client-supplied `X-Client-ID` header
   is dropped and replaced with the socket peer IP. Rate limiting keys on
-  this, so rotating fake headers cannot evade throttling (Step 10/devlog §10)
+  this, so rotating fake headers cannot evade throttling (Step 10/devlog §10).
+  `X-Forwarded-For` is honoured only with `TESTBENCH_TRUST_PROXY_HEADERS=true`
+  behind your own proxy (Step 11a)
+- **Bounded concurrency + keep-alive:** a fixed worker pool
+  (`TESTBENCH_MAX_WORKERS`, default 32) behind a 128-deep listen backlog
+  replaces unbounded threads; HTTP/1.1 keep-alive stays on, closing only
+  when a request was rejected before its body was read (Step 11a)
 
 **Production entrypoint (Step 10a):** the same `TestBenchService` can be
 served by FastAPI via `uvicorn testbench.app:create_fastapi_app --factory`.
@@ -124,7 +130,9 @@ Two transactional patterns matter:
 2. **Idempotency-Key replay.** Feedback, errors, and test runs accept an
    `Idempotency-Key`; the first response is snapshotted and replayed
    (`X-Idempotent-Replay: true`) for retries, while reusing a key with a
-   different payload is a `409`.
+   different payload is a `409`. Since Step 11a the check, insert, and
+   snapshot commit in **one transaction** (`record_*_once` in both
+   backends), so concurrent retries cannot double-record.
 
 **Metrics** are computed in single-pass SQL aggregates (no N+1, no loading
 rows into Python): totals, issue-free count, likes, satisfied count

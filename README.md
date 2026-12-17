@@ -53,7 +53,7 @@ curl -X POST localhost:8080/v1/feedback \
 
 | Access | Method | Path | Purpose |
 | :--- | :--- | :--- | :--- |
-| Public | `GET` | `/health` | Readiness check |
+| Public | `GET` | `/health` | Readiness check (503 when DB is down) |
 | Public | `POST` | `/v1/feedback` | Submit feedback |
 | Public | `POST` | `/v1/errors` | Submit error telemetry |
 | Public | `POST` | `/v1/test-runs` | Report one CI/test result |
@@ -81,7 +81,8 @@ curl -X POST localhost:8080/v1/feedback \
 - [x] **Step 9:** Test-run ingest (CI results: suite, pass/fail, duration, commit)
 - [x] **Step 10a:** FastAPI production dispatch (uvicorn, non-blocking)
 - [x] **Step 10b:** PostgreSQL backend + Alembic migrations
-- [ ] **Step 11:** Scale-out (Redis, worker process, atomic idempotency)
+- [x] **Step 11a:** Atomic idempotency, DB-backed health, bounded server + keep-alive, trusted-proxy identity
+- [ ] **Step 11b:** Redis cache/rate-limiting + outbox worker process
 - [ ] **Step 12:** Dashboard and charts (TypeScript + ECharts)
 - [ ] **Step 13:** Free deployment (Docker Compose + Caddy, Tailscale admin access)
 - [ ] **Step 14:** Load testing; Go ingest gateway only if measured traffic demands it

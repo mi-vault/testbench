@@ -33,6 +33,17 @@ def _parse_bool(raw: str | None, default: bool = False) -> bool:
     raise ConfigError(f"Invalid boolean setting: {raw!r}")
 
 
+def _parse_int(src: Mapping[str, str], key: str, default: int) -> int:
+    """Parses an integer setting with a named ConfigError on bad input."""
+    raw = src.get(key)
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ConfigError(f"Invalid integer setting {key}: {raw!r}") from exc
+
+
 @dataclass(frozen=True)
 class Settings:
     """Validated runtime settings ensuring debug stays off in production."""
@@ -49,6 +60,8 @@ class Settings:
     rate_limit_per_min: int = 30
     cache_ttl_seconds: float = 5.0
     max_body_bytes: int = 65536
+    trust_proxy_headers: bool = False
+    max_workers: int = 32
 
     def __post_init__(self) -> None:
         if self.env not in ("production", "staging", "development"):
@@ -61,6 +74,8 @@ class Settings:
                 raise ConfigError("TESTBENCH_DATABASE_URL must be a postgresql:// URL")
         if self.rate_limit_per_min <= 0 or self.max_body_bytes <= 0:
             raise ConfigError("Limits must be positive integers")
+        if not 1 <= self.max_workers <= 512:
+            raise ConfigError("TESTBENCH_MAX_WORKERS must be between 1 and 512")
         for key_name, secret in (
             ("TESTBENCH_ADMIN_TOKEN", self.admin_token),
             ("TESTBENCH_WEBHOOK_SECRET", self.webhook_secret),
@@ -86,4 +101,8 @@ class Settings:
             rate_limit_per_min=int(src.get("TESTBENCH_RATE_LIMIT_PER_MIN", "30")),
             cache_ttl_seconds=float(src.get("TESTBENCH_CACHE_TTL_SECONDS", "5.0")),
             max_body_bytes=int(src.get("TESTBENCH_MAX_BODY_BYTES", "65536")),
+            trust_proxy_headers=_parse_bool(
+                src.get("TESTBENCH_TRUST_PROXY_HEADERS"), default=False
+            ),
+            max_workers=_parse_int(src, "TESTBENCH_MAX_WORKERS", 32),
         )

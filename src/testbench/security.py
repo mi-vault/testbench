@@ -9,6 +9,7 @@ import re
 import threading
 import time
 from collections import deque
+from collections.abc import Mapping
 from urllib.parse import urlparse
 
 SECURITY_HEADERS: dict[str, str] = {
@@ -101,6 +102,28 @@ def validate_safe_webhook_url(raw_url: str) -> str:
     ):
         raise InputError("webhook_url cannot target private or loopback IPs")
     return cleaned
+
+
+def client_identity(
+    headers: Mapping[str, str], peer: str, *, trust_proxy_headers: bool = False
+) -> str:
+    """Returns the authoritative rate-limit identity for a request.
+
+    Default: the socket peer — client-supplied identity headers are ignored
+    so they cannot be rotated to evade throttling. Only behind a trusted
+    reverse proxy (`trust_proxy_headers`) is the first valid
+    `X-Forwarded-For` entry honoured.
+    """
+    if trust_proxy_headers:
+        for key, value in headers.items():
+            if key.lower() == "x-forwarded-for" and value:
+                candidate = value.split(",", 1)[0].strip()
+                try:
+                    ipaddress.ip_address(candidate)
+                except ValueError:
+                    break
+                return candidate
+    return peer.strip() or "unknown"
 
 
 def hash_token(raw_token: str, pepper: str) -> str:

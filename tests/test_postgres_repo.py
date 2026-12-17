@@ -102,6 +102,18 @@ class PostgresRepositoryIntegrationTests(unittest.TestCase):
         repo.save_idempotency(f"fb:{slug}", "k1", "hash1", 201, {"id": "fb_x"})
         self.assertEqual(repo.check_idempotency(f"fb:{slug}", "k1", "hash1")[1]["id"], "fb_x")
 
+        first, replayed = repo.record_feedback_once(
+            slug, 5, True, True, "atomic", "1.0",
+            idempotency_key="k2", payload_hash="h2",
+        )
+        self.assertFalse(replayed)
+        again, replayed_again = repo.record_feedback_once(
+            slug, 5, True, True, "atomic", "1.0",
+            idempotency_key="k2", payload_hash="h2",
+        )
+        self.assertTrue(replayed_again)
+        self.assertEqual(first["id"], again["id"])
+
         due = repo.fetch_due_outbox(time.time() + 60)
         self.assertTrue(any(e["topic"] == "test.failed" for e in due))
         repo.mark_outbox_delivered(str(due[0]["id"]))

@@ -247,19 +247,40 @@ class PulseRepository:
             raise NotFoundError("Project not found")
         return row
 
-    def check_idempotency(self, scope: str, key: str, payload_hash: str) -> tuple[int, dict[str, object]] | None:
-        """Returns cached response for matching Idempotency-Key or raises ConflictError."""
-        compound = f"{scope}:{key}"
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT payload_hash, status_code, response_json FROM idempotency_keys WHERE scope_key = ?",
-                (compound,),
-            ).fetchone()
+    def _project_exists_locked(self, slug: str) -> bool:
+        """Checks project existence; caller must hold ``self._lock``."""
+        row = self._conn.execute(
+            "SELECT 1 FROM projects WHERE slug = ?", (slug,)
+        ).fetchone()
+        return row is not None
+
+    def _check_idempotency_locked(
+        self, scope: str, key: str, payload_hash: str
+    ) -> tuple[int, dict[str, object]] | None:
+        """Returns an idempotent replay or raises ConflictError; lock must be held."""
+        row = self._conn.execute(
+            "SELECT payload_hash, status_code, response_json FROM idempotency_keys WHERE scope_key = ?",
+            (f"{scope}:{key}",),
+        ).fetchone()
         if not row:
             return None
         if row["payload_hash"] != payload_hash:
             raise ConflictError("Idempotency-Key reused with different payload")
         return int(row["status_code"]), json.loads(row["response_json"])
+
+    def _save_idempotency_locked(
+        self, scope: str, key: str, payload_hash: str, status: int, body: dict[str, object]
+    ) -> None:
+        """Persists an idempotency snapshot inside the caller's transaction."""
+        self._conn.execute(
+            "INSERT INTO idempotency_keys(scope_key, payload_hash, status_code, response_json) VALUES (?, ?, ?, ?)",
+            (f"{scope}:{key}", payload_hash, status, json.dumps(body)),
+        )
+
+    def check_idempotency(self, scope: str, key: str, payload_hash: str) -> tuple[int, dict[str, object]] | None:
+        """Returns cached response for matching Idempotency-Key or raises ConflictError."""
+        with self._lock:
+            return self._check_idempotency_locked(scope, key, payload_hash)
 
     def save_idempotency(self, scope: str, key: str, payload_hash: str, status: int, body: dict[str, object]) -> None:
         """Persists idempotent response snapshot for duplicate retry defense."""
@@ -268,6 +289,15 @@ class PulseRepository:
                 "INSERT OR REPLACE INTO idempotency_keys(scope_key, payload_hash, status_code, response_json) VALUES (?, ?, ?, ?)",
                 (f"{scope}:{key}", payload_hash, status, json.dumps(body)),
             )
+
+    def ping(self) -> bool:
+        """Returns True when the database answers a trivial query."""
+        try:
+            with self._lock:
+                self._conn.execute("SELECT 1").fetchone()
+            return True
+        except sqlite3.Error:
+            return False
 
     def record_feedback(
         self,
@@ -279,10 +309,39 @@ class PulseRepository:
         app_version: str,
     ) -> dict[str, object]:
         """Inserts feedback and enqueues an outbox notification atomically."""
-        self.get_project(project_slug)
+        result, _ = self.record_feedback_once(
+            project_slug, satisfaction, no_issues, liked, comment, app_version
+        )
+        return result
+
+    def record_feedback_once(
+        self,
+        project_slug: str,
+        satisfaction: int,
+        no_issues: bool,
+        liked: bool,
+        comment: str,
+        app_version: str,
+        *,
+        idempotency_key: str | None = None,
+        payload_hash: str | None = None,
+    ) -> tuple[dict[str, object], bool]:
+        """Atomically inserts feedback unless ``idempotency_key`` already replayed.
+
+        Dedupe check, insert, outbox row, and idempotency snapshot commit in
+        one transaction under one lock, so concurrent retries create exactly
+        one record. Returns ``(result, replayed)``.
+        """
+        if idempotency_key and not payload_hash:
+            raise ValueError("payload_hash is required with an idempotency key")
         fb_id = f"fb_{secrets.token_hex(8)}"
-        outbox_id = f"evt_{secrets.token_hex(8)}"
         now = time.time()
+        result: dict[str, object] = {
+            "id": fb_id,
+            "project_slug": project_slug,
+            "status": "new",
+            "version": 1,
+        }
         payload = json.dumps(
             {
                 "id": fb_id,
@@ -292,19 +351,32 @@ class PulseRepository:
                 "liked": liked,
             }
         )
-        with self._lock, self._conn:
-            self._conn.execute(
-                "INSERT INTO feedback_entries(id, project_slug, satisfaction, no_issues, liked, comment, app_version, status, version, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, 'new', 1, ?)",
-                (fb_id, project_slug, satisfaction, int(no_issues), int(liked), comment, app_version, now),
-            )
-            self._conn.execute(
-                "INSERT INTO outbox_events(id, topic, payload_json, attempts, max_attempts, status, next_retry_at, created_at) "
-                "VALUES (?, 'feedback.created', ?, 0, 3, 'pending', ?, ?)",
-                (outbox_id, payload, now, now),
-            )
+        with self._lock:
+            if idempotency_key:
+                cached = self._check_idempotency_locked(
+                    f"fb:{project_slug}", idempotency_key, payload_hash or ""
+                )
+                if cached is not None:
+                    return cached[1], True
+            if not self._project_exists_locked(project_slug):
+                raise NotFoundError("Project not found")
+            with self._conn:
+                self._conn.execute(
+                    "INSERT INTO feedback_entries(id, project_slug, satisfaction, no_issues, liked, comment, app_version, status, version, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, 'new', 1, ?)",
+                    (fb_id, project_slug, satisfaction, int(no_issues), int(liked), comment, app_version, now),
+                )
+                self._conn.execute(
+                    "INSERT INTO outbox_events(id, topic, payload_json, attempts, max_attempts, status, next_retry_at, created_at) "
+                    "VALUES (?, 'feedback.created', ?, 0, 3, 'pending', ?, ?)",
+                    (f"evt_{secrets.token_hex(8)}", payload, now, now),
+                )
+                if idempotency_key:
+                    self._save_idempotency_locked(
+                        f"fb:{project_slug}", idempotency_key, payload_hash or "", 201, result
+                    )
         self.cache.invalidate(project_slug)
-        return {"id": fb_id, "project_slug": project_slug, "status": "new", "version": 1}
+        return result, False
 
     def update_feedback_status(self, feedback_id: str, new_status: str, expected_version: int) -> dict[str, object]:
         """Updates feedback triage status using optimistic locking on version."""
@@ -335,34 +407,66 @@ class PulseRepository:
         severity: str,
     ) -> dict[str, object]:
         """Ingests sanitized error telemetry and queues critical alerts."""
-        self.get_project(project_slug)
+        result, _ = self.record_error_once(
+            project_slug, error_code, message, environment, app_version, severity
+        )
+        return result
+
+    def record_error_once(
+        self,
+        project_slug: str,
+        error_code: str,
+        message: str,
+        environment: str,
+        app_version: str,
+        severity: str,
+        *,
+        idempotency_key: str | None = None,
+        payload_hash: str | None = None,
+    ) -> tuple[dict[str, object], bool]:
+        """Atomically ingests an error with optional Idempotency-Key dedupe."""
+        if idempotency_key and not payload_hash:
+            raise ValueError("payload_hash is required with an idempotency key")
         err_id = f"err_{secrets.token_hex(8)}"
         fingerprint = error_fingerprint(project_slug, error_code, message)
         now = time.time()
-        with self._lock, self._conn:
-            self._conn.execute(
-                "INSERT INTO error_events(id, project_slug, error_code, fingerprint, message, environment, app_version, severity, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (err_id, project_slug, error_code, fingerprint, message, environment, app_version, severity, now),
-            )
-            if severity in ("high", "critical"):
-                outbox_id = f"evt_{secrets.token_hex(8)}"
-                payload = json.dumps(
-                    {
-                        "id": err_id,
-                        "project_slug": project_slug,
-                        "error_code": error_code,
-                        "fingerprint": fingerprint,
-                        "severity": severity,
-                    }
+        result: dict[str, object] = {"id": err_id, "fingerprint": fingerprint, "severity": severity}
+        with self._lock:
+            if idempotency_key:
+                cached = self._check_idempotency_locked(
+                    f"err:{project_slug}", idempotency_key, payload_hash or ""
                 )
+                if cached is not None:
+                    return cached[1], True
+            if not self._project_exists_locked(project_slug):
+                raise NotFoundError("Project not found")
+            with self._conn:
                 self._conn.execute(
-                    "INSERT INTO outbox_events(id, topic, payload_json, attempts, max_attempts, status, next_retry_at, created_at) "
-                    "VALUES (?, 'error.alert', ?, 0, 3, 'pending', ?, ?)",
-                    (outbox_id, payload, now, now),
+                    "INSERT INTO error_events(id, project_slug, error_code, fingerprint, message, environment, app_version, severity, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (err_id, project_slug, error_code, fingerprint, message, environment, app_version, severity, now),
                 )
+                if severity in ("high", "critical"):
+                    payload = json.dumps(
+                        {
+                            "id": err_id,
+                            "project_slug": project_slug,
+                            "error_code": error_code,
+                            "fingerprint": fingerprint,
+                            "severity": severity,
+                        }
+                    )
+                    self._conn.execute(
+                        "INSERT INTO outbox_events(id, topic, payload_json, attempts, max_attempts, status, next_retry_at, created_at) "
+                        "VALUES (?, 'error.alert', ?, 0, 3, 'pending', ?, ?)",
+                        (f"evt_{secrets.token_hex(8)}", payload, now, now),
+                    )
+                if idempotency_key:
+                    self._save_idempotency_locked(
+                        f"err:{project_slug}", idempotency_key, payload_hash or "", 201, result
+                    )
         self.cache.invalidate(project_slug)
-        return {"id": err_id, "fingerprint": fingerprint, "severity": severity}
+        return result, False
 
     def record_test_run(
         self,
@@ -376,38 +480,73 @@ class PulseRepository:
         message: str,
     ) -> dict[str, object]:
         """Stores one CI/test result; failed/error runs enqueue a test.failed alert."""
-        self.get_project(project_slug)
+        result, _ = self.record_test_run_once(
+            project_slug, suite, test_name, status, duration_ms, commit_sha, ci_url, message
+        )
+        return result
+
+    def record_test_run_once(
+        self,
+        project_slug: str,
+        suite: str,
+        test_name: str,
+        status: str,
+        duration_ms: int,
+        commit_sha: str,
+        ci_url: str,
+        message: str,
+        *,
+        idempotency_key: str | None = None,
+        payload_hash: str | None = None,
+    ) -> tuple[dict[str, object], bool]:
+        """Atomically stores a test run with optional Idempotency-Key dedupe."""
+        if idempotency_key and not payload_hash:
+            raise ValueError("payload_hash is required with an idempotency key")
         run_id = f"tr_{secrets.token_hex(8)}"
         now = time.time()
-        with self._lock, self._conn:
-            self._conn.execute(
-                "INSERT INTO test_runs(id, project_slug, suite, test_name, status, duration_ms, commit_sha, ci_url, message, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (run_id, project_slug, suite, test_name, status, duration_ms, commit_sha, ci_url, message, now),
-            )
-            if status in ("failed", "error"):
-                payload = json.dumps(
-                    {
-                        "id": run_id,
-                        "project_slug": project_slug,
-                        "suite": suite,
-                        "test_name": test_name,
-                        "status": status,
-                        "commit_sha": commit_sha,
-                    }
-                )
-                self._conn.execute(
-                    "INSERT INTO outbox_events(id, topic, payload_json, attempts, max_attempts, status, next_retry_at, created_at) "
-                    "VALUES (?, 'test.failed', ?, 0, 3, 'pending', ?, ?)",
-                    (f"evt_{secrets.token_hex(8)}", payload, now, now),
-                )
-        return {
+        result: dict[str, object] = {
             "id": run_id,
             "project_slug": project_slug,
             "suite": suite,
             "test_name": test_name,
             "status": status,
         }
+        with self._lock:
+            if idempotency_key:
+                cached = self._check_idempotency_locked(
+                    f"tr:{project_slug}", idempotency_key, payload_hash or ""
+                )
+                if cached is not None:
+                    return cached[1], True
+            if not self._project_exists_locked(project_slug):
+                raise NotFoundError("Project not found")
+            with self._conn:
+                self._conn.execute(
+                    "INSERT INTO test_runs(id, project_slug, suite, test_name, status, duration_ms, commit_sha, ci_url, message, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (run_id, project_slug, suite, test_name, status, duration_ms, commit_sha, ci_url, message, now),
+                )
+                if status in ("failed", "error"):
+                    payload = json.dumps(
+                        {
+                            "id": run_id,
+                            "project_slug": project_slug,
+                            "suite": suite,
+                            "test_name": test_name,
+                            "status": status,
+                            "commit_sha": commit_sha,
+                        }
+                    )
+                    self._conn.execute(
+                        "INSERT INTO outbox_events(id, topic, payload_json, attempts, max_attempts, status, next_retry_at, created_at) "
+                        "VALUES (?, 'test.failed', ?, 0, 3, 'pending', ?, ?)",
+                        (f"evt_{secrets.token_hex(8)}", payload, now, now),
+                    )
+                if idempotency_key:
+                    self._save_idempotency_locked(
+                        f"tr:{project_slug}", idempotency_key, payload_hash or "", 201, result
+                    )
+        return result, False
 
     def get_summary(self, project_slug: str) -> ProjectSummary:
         """Computes indexed single-pass summary metrics with TTL caching."""

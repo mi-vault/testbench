@@ -14,6 +14,7 @@ from testbench.security import (
     RateLimitError,
     SlidingWindowRateLimiter,
     UnsupportedMediaError,
+    client_identity,
     escape_html,
     sanitize_slug,
     sanitize_text,
@@ -127,11 +128,7 @@ class TestBenchService:
         self._require_ingest_token(headers, slug)
 
         idem_key = self._header(headers, "Idempotency-Key")
-        payload_hash = hashlib.sha256(body).hexdigest()
-        if idem_key:
-            cached = self.repo.check_idempotency(f"fb:{slug}", idem_key, payload_hash)
-            if cached:
-                return self._json(cached[0], cached[1], {"X-Idempotent-Replay": "true"})
+        payload_hash = hashlib.sha256(body).hexdigest() if idem_key else None
 
         raw_sat = data.get("satisfaction")
         if isinstance(raw_sat, bool) or not isinstance(raw_sat, int) or not 1 <= raw_sat <= 5:
@@ -142,9 +139,12 @@ class TestBenchService:
         comment = sanitize_text(self._opt_str(data, "comment", ""), max_len=1000, allow_empty=True)
         app_version = sanitize_text(self._opt_str(data, "app_version", "0.0.0"), max_len=32)
 
-        res = self.repo.record_feedback(slug, raw_sat, no_issues, liked, comment, app_version)
-        if idem_key:
-            self.repo.save_idempotency(f"fb:{slug}", idem_key, payload_hash, 201, res)
+        res, replayed = self.repo.record_feedback_once(
+            slug, raw_sat, no_issues, liked, comment, app_version,
+            idempotency_key=idem_key, payload_hash=payload_hash,
+        )
+        if replayed:
+            return self._json(201, res, {"X-Idempotent-Replay": "true"})
         return self._json(201, res)
 
     def _handle_error_ingest(self, headers: dict[str, str], body: bytes) -> tuple[int, dict[str, str], bytes]:
@@ -158,10 +158,6 @@ class TestBenchService:
 
         idem_key = self._header(headers, "Idempotency-Key")
         payload_hash = hashlib.sha256(body).hexdigest() if idem_key else None
-        if idem_key:
-            cached = self.repo.check_idempotency(f"err:{slug}", idem_key, payload_hash or "")
-            if cached:
-                return self._json(cached[0], cached[1], {"X-Idempotent-Replay": "true"})
 
         error_code = sanitize_slug(self._opt_str(data, "error_code"))
         raw_message = sanitize_text(self._opt_str(data, "message"), max_len=500)
@@ -174,9 +170,12 @@ class TestBenchService:
             raise InputError("Invalid severity")
         app_version = sanitize_text(self._opt_str(data, "app_version", "0.0.0"), max_len=32)
 
-        res = self.repo.record_error(slug, error_code, message, environment, app_version, severity)
-        if idem_key:
-            self.repo.save_idempotency(f"err:{slug}", idem_key, payload_hash or "", 201, res)
+        res, replayed = self.repo.record_error_once(
+            slug, error_code, message, environment, app_version, severity,
+            idempotency_key=idem_key, payload_hash=payload_hash,
+        )
+        if replayed:
+            return self._json(201, res, {"X-Idempotent-Replay": "true"})
         return self._json(201, res)
 
     def _handle_test_run_submit(self, headers: dict[str, str], body: bytes) -> tuple[int, dict[str, str], bytes]:
@@ -190,10 +189,6 @@ class TestBenchService:
 
         idem_key = self._header(headers, "Idempotency-Key")
         payload_hash = hashlib.sha256(body).hexdigest() if idem_key else None
-        if idem_key:
-            cached = self.repo.check_idempotency(f"tr:{slug}", idem_key, payload_hash or "")
-            if cached:
-                return self._json(cached[0], cached[1], {"X-Idempotent-Replay": "true"})
 
         suite = sanitize_text(self._opt_str(data, "suite"), max_len=100)
         test_name = sanitize_text(self._opt_str(data, "test_name"), max_len=300)
@@ -224,11 +219,12 @@ class TestBenchService:
             sanitize_text(self._opt_str(data, "message", ""), max_len=2000, allow_empty=True)
         )
 
-        res = self.repo.record_test_run(
-            slug, suite, test_name, status, raw_duration, commit_sha, ci_url, message
+        res, replayed = self.repo.record_test_run_once(
+            slug, suite, test_name, status, raw_duration, commit_sha, ci_url, message,
+            idempotency_key=idem_key, payload_hash=payload_hash,
         )
-        if idem_key:
-            self.repo.save_idempotency(f"tr:{slug}", idem_key, payload_hash or "", 201, res)
+        if replayed:
+            return self._json(201, res, {"X-Idempotent-Replay": "true"})
         return self._json(201, res)
 
     @staticmethod
@@ -298,6 +294,8 @@ class TestBenchService:
 
         try:
             if method == "GET" and path == "/health":
+                if not self.repo.ping():
+                    return self._json(503, {"status": "degraded", "service": "testbench"})
                 return self._json(200, {"status": "ok", "service": "testbench"})
 
             if method == "POST" and path == "/v1/feedback":
@@ -435,7 +433,11 @@ def create_fastapi_app(settings: Settings | None = None):
             raw_path = f"{raw_path}?{request.url.query}"
         body = await request.body()
         req_hdrs = {k: v for k, v in request.headers.items() if k.lower() != "x-client-id"}
-        req_hdrs["X-Client-ID"] = request.client.host if request.client else "unknown"
+        req_hdrs["X-Client-ID"] = client_identity(
+            req_hdrs,
+            request.client.host if request.client else "unknown",
+            trust_proxy_headers=resolved.trust_proxy_headers,
+        )
         # Synchronous service: keep DB work off the event loop.
         status, hdrs, content = await run_in_threadpool(
             svc.handle, request.method, raw_path, req_hdrs, body

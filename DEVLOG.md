@@ -227,3 +227,29 @@ table the reference schema was missing; the repository's idempotent
 Verified against a real local PostgreSQL 16 cluster via the gated
 integration test in `tests/test_postgres_repo.py`
 (`TESTBENCH_TEST_DATABASE_URL`), which skips cleanly without one.
+
+## 14. Step 11a: Atomic Idempotency, Health, Bounded Server, Trusted Proxy
+
+Split decision (like Step 10): 11a is everything verifiable without new
+external services; Redis + the worker process are Step 11b.
+
+- **Atomic idempotency:** `record_feedback_once` / `record_error_once` /
+  `record_test_run_once` in both backends do dedupe-check → existence-check
+  → insert (+ outbox) → idempotency snapshot in a single transaction under
+  one lock. The old flow (check, record, save as three separate locked
+  calls) could double-record under concurrent retries and lose the snapshot
+  if the process died between record and save. Public `record_*` methods
+  remain as wrappers so existing callers/tests are untouched.
+- **DB-backed `/health`:** `repo.ping()` (`SELECT 1`) gates the response —
+  `503 {"status":"degraded"}` when the database is unreachable, still with
+  zero config/detail leakage.
+- **Bounded server:** `ThreadingHTTPServer` defaults (unbounded threads,
+  backlog 5) replaced by a `ThreadPoolExecutor` server
+  (`TESTBENCH_MAX_WORKERS`, default 32, validated 1–512) with a 128-deep
+  backlog; HTTP/1.1 keep-alive is on, closing only on pre-read rejections
+  (unread bodies would desync the connection). Graceful SIGINT/SIGTERM
+  shutdown via a shutdown thread.
+- **Trusted-proxy identity:** `client_identity()` in `security.py` — socket
+  peer by default; first valid `X-Forwarded-For` entry only when
+  `TESTBENCH_TRUST_PROXY_HEADERS=true`. Trade-off unchanged from §10: with
+  the flag off behind a proxy, all clients share the proxy's bucket.
