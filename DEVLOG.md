@@ -201,6 +201,32 @@ integration-tested step, not a ride-along in this diff. Also fixed in
 passing: recent test-run ordering gained a `rowid DESC` tiebreak, since
 equal `created_at` ticks (coarse clocks) made "latest first" flaky.
 
+## 15. Step 11b + Merge: Redis Rate Limiting & Outbox Worker
+
+While Step 11a was being built locally, `main` gained `91c6d44`
+("Step 11: Redis rate limiting, atomic idempotency, and outbox worker")
+from a parallel session. Merged rather than force-pushed over, with one
+editorial decision: **one atomic mechanism, not two.** The remote commit's
+app-level `AtomicIdempotencyStore` (claim/complete/release around
+non-atomic record calls, concurrent duplicates get `409`) is superseded by
+Step 11a's storage-level `record_*_once` (dedupe check + insert + snapshot
+in one DB transaction; concurrent retries replay with `201`), so the claim
+store was dropped during conflict resolution and its dedicated test
+removed — the HTTP-level replay/409 behaviour it tested still passes
+against the storage-atomic handlers.
+
+Adopted from the remote commit: `RedisRateLimiter` + `create_rate_limiter`
+(sorted-set sliding window, selected by `TESTBENCH_REDIS_URL`, in-memory
+fallback), the standalone worker (`python -m testbench.worker`,
+`run_worker_once`/`run_worker_loop`, SSRF-checked sender resolving each
+project's webhook URL), and its tests (fake-Redis limiter + worker
+delivery). Bug fixed in passing: the worker called
+`validate_safe_webhook_url(url, allow_private=…)` but no such parameter
+existed — it is now a real keyword (debug-only escape hatch permitting
+http/private targets; credentials still always rejected), and the
+worker's URL-open lines carry Ruff `S310` annotations alongside Bandit's
+`nosec`.
+
 ## 13. Step 10b: PostgreSQL Backend + Alembic Baseline
 
 `storage_pg.PostgresPulseRepository` mirrors the SQLite repository's public

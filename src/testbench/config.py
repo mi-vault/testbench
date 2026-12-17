@@ -57,6 +57,7 @@ class Settings:
     api_key_pepper: str
     db_path: str = ":memory:"
     database_url: str = ""
+    redis_url: str = ""
     rate_limit_per_min: int = 30
     cache_ttl_seconds: float = 5.0
     max_body_bytes: int = 65536
@@ -72,6 +73,10 @@ class Settings:
             parsed = urlparse(self.database_url)
             if parsed.scheme not in ("postgres", "postgresql") or not parsed.netloc:
                 raise ConfigError("TESTBENCH_DATABASE_URL must be a postgresql:// URL")
+        if self.redis_url:
+            parsed_redis = urlparse(self.redis_url)
+            if parsed_redis.scheme not in ("redis", "rediss") or not parsed_redis.netloc:
+                raise ConfigError("TESTBENCH_REDIS_URL must be a redis:// or rediss:// URL")
         if self.rate_limit_per_min <= 0 or self.max_body_bytes <= 0:
             raise ConfigError("Limits must be positive integers")
         if not 1 <= self.max_workers <= 512:
@@ -98,6 +103,7 @@ class Settings:
             api_key_pepper=src.get("TESTBENCH_API_KEY_PEPPER", ""),
             db_path=src.get("TESTBENCH_DB_PATH", ":memory:"),
             database_url=src.get("TESTBENCH_DATABASE_URL", "").strip(),
+            redis_url=src.get("TESTBENCH_REDIS_URL", "").strip(),
             rate_limit_per_min=int(src.get("TESTBENCH_RATE_LIMIT_PER_MIN", "30")),
             cache_ttl_seconds=float(src.get("TESTBENCH_CACHE_TTL_SECONDS", "5.0")),
             max_body_bytes=int(src.get("TESTBENCH_MAX_BODY_BYTES", "65536")),

@@ -80,14 +80,22 @@ def scrub_secrets(value: str) -> str:
     return _SECRET_RE.sub("[REDACTED]", value)
 
 
-def validate_safe_webhook_url(raw_url: str) -> str:
-    """Validates external HTTPS webhook URLs and blocks loopback or private SSRF targets."""
+def validate_safe_webhook_url(raw_url: str, *, allow_private: bool = False) -> str:
+    """Validates external HTTPS webhook URLs and blocks loopback or private SSRF targets.
+
+    ``allow_private=True`` is a development-only escape hatch (used by the
+    worker in debug mode): it permits http and private/loopback targets.
+    Embedded credentials are rejected either way.
+    """
     cleaned = sanitize_text(raw_url, max_len=300)
     parsed = urlparse(cleaned)
-    if parsed.scheme != "https" or not parsed.netloc or not parsed.hostname:
+    allowed_schemes = ("https", "http") if allow_private else ("https",)
+    if parsed.scheme not in allowed_schemes or not parsed.netloc or not parsed.hostname:
         raise InputError("webhook_url must be a valid https:// URL")
     if parsed.username or parsed.password:
         raise InputError("webhook_url cannot embed credentials")
+    if allow_private:
+        return cleaned
 
     host = parsed.hostname.strip().lower()
     if host in ("localhost", "localhost.localdomain") or host.endswith(".local") or host.endswith(".internal"):

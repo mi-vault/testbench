@@ -182,9 +182,15 @@ Alembic baseline in `migrations/` (`alembic upgrade head`, URL from
   downstream from a retry storm; DLQ events can be inspected and replayed
   from the admin API
 
-> Current state: the dispatcher is a tested library used by embedders/tests;
-> running it as a separate always-on worker process is Step 11 in the
-> roadmap.
+**Worker process (Step 11b):** `python -m testbench.worker` runs
+`run_worker_loop()` in `src/testbench/worker.py` — it polls
+`process_due()` on an interval and delivers each event via an
+SSRF-checked HTTP sender that resolves the project's `webhook_url` from
+the payload (private/loopback targets allowed only in debug mode via
+`validate_safe_webhook_url(..., allow_private=...)`). Rate limiting is
+likewise distributed when `TESTBENCH_REDIS_URL` is set: `RedisRateLimiter`
+in `src/testbench/scale.py` (sorted-set sliding window) replaces the
+in-memory limiter through the same `RateLimiter` protocol.
 
 ## End-to-End Example
 

@@ -6,13 +6,13 @@ from dataclasses import asdict
 from urllib.parse import parse_qs, urlparse
 
 from testbench.config import Settings
+from testbench.scale import RateLimiter, create_rate_limiter
 from testbench.security import (
     SECURITY_HEADERS,
     AuthError,
     InputError,
     PayloadTooLargeError,
     RateLimitError,
-    SlidingWindowRateLimiter,
     UnsupportedMediaError,
     client_identity,
     escape_html,
@@ -34,10 +34,15 @@ _ALLOWED_TEST_STATUSES = {"passed", "failed", "error", "skipped"}
 class TestBenchService:
     """HTTP router enforcing public form sanitization, strict admin guards, caching, and exports."""
 
-    def __init__(self, settings: Settings, repo: PulseRepository | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        repo: PulseRepository | None = None,
+        rate_limiter: RateLimiter | None = None,
+    ) -> None:
         self.settings = settings
         self.repo = repo or create_repository(settings)
-        self.rate_limiter = SlidingWindowRateLimiter(settings.rate_limit_per_min)
+        self.rate_limiter = rate_limiter or create_rate_limiter(settings)
 
     @staticmethod
     def _header(headers: dict[str, str], target: str) -> str | None:
