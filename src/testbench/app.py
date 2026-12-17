@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import asdict
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from testbench.config import Settings
@@ -30,6 +31,16 @@ _ALLOWED_ENVIRONMENTS = {"production", "staging", "development"}
 _ALLOWED_SEVERITIES = {"low", "medium", "high", "critical"}
 _ALLOWED_TEST_STATUSES = {"passed", "failed", "error", "skipped"}
 
+_DASHBOARD_ASSETS = {
+    "index.html": "text/html; charset=utf-8",
+    "app.js": "text/javascript; charset=utf-8",
+    "styles.css": "text/css; charset=utf-8",
+}
+_DASHBOARD_CSP = (
+    "default-src 'none'; script-src 'self'; style-src 'self'; "
+    "connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'"
+)
+
 
 class TestBenchService:
     """HTTP router enforcing public form sanitization, strict admin guards, caching, and exports."""
@@ -52,6 +63,22 @@ class TestBenchService:
             if k.lower() == low:
                 return v
         return None
+
+    @staticmethod
+    def _serve_dashboard_asset(name: str) -> tuple[int, dict[str, str], bytes]:
+        """Serves a whitelisted dashboard asset with a dashboard-scoped CSP."""
+        content_type = _DASHBOARD_ASSETS.get(name)
+        if content_type is None:
+            return TestBenchService._json(404, {"error": "Not found"})
+        asset_path = Path(__file__).parent / "dashboard" / name
+        try:
+            body = asset_path.read_bytes()
+        except OSError:
+            return TestBenchService._json(404, {"error": "Not found"})
+        hdrs = dict(SECURITY_HEADERS)
+        hdrs["Content-Type"] = content_type
+        hdrs["Content-Security-Policy"] = _DASHBOARD_CSP
+        return 200, hdrs, body
 
     @staticmethod
     def _json(status: int, payload: object, extra: dict[str, str] | None = None) -> tuple[int, dict[str, str], bytes]:
@@ -298,6 +325,12 @@ class TestBenchService:
         qs = parse_qs(query)
 
         try:
+            if method == "GET" and path in ("/dashboard", "/dashboard/"):
+                return self._serve_dashboard_asset("index.html")
+
+            if method == "GET" and path.startswith("/dashboard/"):
+                return self._serve_dashboard_asset(path[len("/dashboard/") :])
+
             if method == "GET" and path == "/health":
                 if not self.repo.ping():
                     return self._json(503, {"status": "degraded", "service": "testbench"})
@@ -338,6 +371,19 @@ class TestBenchService:
                 if method == "POST" and path.startswith("/v1/admin/projects/") and path.endswith("/rotate-token"):
                     slug = sanitize_slug(path[len("/v1/admin/projects/") : -len("/rotate-token")])
                     return self._json(200, self.repo.rotate_ingest_token(slug))
+
+                if method == "GET" and path == "/v1/admin/stats/timeseries":
+                    project = qs.get("project", [""])[0].strip()
+                    if not project:
+                        raise InputError("project query parameter is required")
+                    ts_slug = sanitize_slug(project)
+                    try:
+                        ts_days = int(qs.get("days", ["14"])[0])
+                    except ValueError as exc:
+                        raise InputError("days must be an integer") from exc
+                    if not 1 <= ts_days <= 90:
+                        raise InputError("days must be between 1 and 90")
+                    return self._json(200, self.repo.get_timeseries(ts_slug, ts_days))
 
                 if method == "GET" and path.startswith("/v1/admin/reports/"):
                     slug = sanitize_slug(path[len("/v1/admin/reports/") :])

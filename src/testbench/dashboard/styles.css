@@ -1,0 +1,18 @@
+body {
+  font-family: system-ui, sans-serif;
+  margin: 1.5rem auto;
+  max-width: 56rem;
+  padding: 0 1rem;
+  line-height: 1.45;
+}
+form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  align-items: end;
+  margin-bottom: 1rem;
+}
+label { display: flex; flex-direction: column; gap: 0.25rem; font-size: 0.9rem; }
+input, select, button { font-size: 1rem; padding: 0.4rem 0.6rem; }
+section { margin: 1.5rem 0; }
+svg { width: 100%; height: auto; background: #f8f8f8; border: 1px solid #ddd; }

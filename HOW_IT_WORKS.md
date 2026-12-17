@@ -192,6 +192,18 @@ likewise distributed when `TESTBENCH_REDIS_URL` is set: `RedisRateLimiter`
 in `src/testbench/scale.py` (sorted-set sliding window) replaces the
 in-memory limiter through the same `RateLimiter` protocol.
 
+## Dashboard (Step 12)
+
+`GET /dashboard` serves a zero-build static app from
+`src/testbench/dashboard/` (whitelisted `index.html`/`app.js`/`styles.css`
+only, dashboard-scoped CSP). The page stores the admin token in
+`localStorage`, then calls the admin-gated
+`GET /v1/admin/stats/timeseries?project=<slug>&days=<1-90>` endpoint and
+renders inline SVG charts from the returned series — no framework, no CDN.
+Both backends zero-fill missing days (`get_timeseries` in `storage.py` /
+`storage_pg.py`, bucketing by UTC date), so charts always have a complete
+axis even for quiet projects.
+
 ## End-to-End Example
 
 ```bash

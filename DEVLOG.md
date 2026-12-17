@@ -227,6 +227,25 @@ http/private targets; credentials still always rejected), and the
 worker's URL-open lines carry Ruff `S310` annotations alongside Bandit's
 `nosec`.
 
+## 16. Step 12: Dashboard & Charts
+
+Deliberately not the originally-planned React/TypeScript build: the
+dashboard is three static files (`index.html`, `app.js`, `styles.css`)
+inside the package, served by the service itself at `/dashboard`. Zero
+build step, zero CDN, zero new dependencies — charts are inline SVG
+generated from numeric series, which also keeps the strict CSP workable
+(a dashboard-scoped CSP replaces `default-src 'none'` only for these
+whitelisted assets; path traversal like `/dashboard/../config.py` is a
+404 by whitelist construction).
+
+Data comes from `GET /v1/admin/stats/timeseries?project=&days=` (admin
+Bearer, days validated 1–90). Both backends bucket by UTC date and the
+repository zero-fills missing days so the frontend always receives
+equal-length arrays; test pass rate excludes skipped runs from the
+denominator (same definition as the Step 9 report). The page keeps the
+admin token in `localStorage` only — appropriate for a single-operator
+local tool; multi-user auth remains a future step.
+
 ## 13. Step 10b: PostgreSQL Backend + Alembic Baseline
 
 `storage_pg.PostgresPulseRepository` mirrors the SQLite repository's public

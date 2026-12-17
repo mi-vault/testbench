@@ -34,6 +34,7 @@ Detailed decisions, edge cases, and learnings are documented in the [Lab Noteboo
 
 - **Feedback & Error Ingest**: Satisfaction (1–5), `no_issues`, likes, and secret-scrubbed error telemetry — idempotency-key protected on both endpoints.
 - **Acclaim Analytics**: Issue-free rate, average satisfaction, like rate, User-Acclaimed badge, and error clusters per project.
+- **Dashboard**: Token-gated charts at `/dashboard` — satisfaction, feedback/errors per day, and test pass rate over time.
 - **Admin Triage**: Feedback statuses with optimistic locking, postmortems, and an audit log.
 - **Reliable Alerts**: Transactional outbox, exponential backoff, circuit breaker, DLQ inspection/replay, HMAC-signed webhooks, standalone worker (`python -m testbench.worker`), optional Redis rate limiting.
 - **Security by Default**: Fail-closed config, hashed ingest tokens, XSS escaping, security headers, SSRF guards, log redaction.
@@ -83,7 +84,7 @@ curl -X POST localhost:8080/v1/feedback \
 - [x] **Step 10b:** PostgreSQL backend + Alembic migrations
 - [x] **Step 11a:** Atomic idempotency, DB-backed health, bounded server + keep-alive, trusted-proxy identity
 - [x] **Step 11b:** Redis rate limiting + outbox worker process
-- [ ] **Step 12:** Dashboard and charts (TypeScript + ECharts)
+- [x] **Step 12:** Dashboard and charts (static dashboard + timeseries API)
 - [ ] **Step 13:** Free deployment (Docker Compose + Caddy, Tailscale admin access)
 - [ ] **Step 14:** Load testing; Go ingest gateway only if measured traffic demands it
 - [ ] **Step 15:** Optional intelligence (anomaly detection, embeddings, LLM digests)

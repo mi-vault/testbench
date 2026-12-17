@@ -598,6 +598,97 @@ class PulseRepository:
         self.cache.set(project_slug, summary)
         return summary
 
+    def get_timeseries(self, project_slug: str, days: int = 14) -> dict[str, object]:
+        """Returns per-day series (oldest first) for the dashboard charts."""
+        self.get_project(project_slug)
+        from datetime import UTC, datetime, timedelta
+
+        end_day = datetime.now(UTC).date()
+        start_day = end_day - timedelta(days=days - 1)
+        start_epoch = datetime(
+            start_day.year, start_day.month, start_day.day, tzinfo=UTC
+        ).timestamp()
+        day_list = [(start_day + timedelta(days=i)).isoformat() for i in range(days)]
+
+        fb_by_day: dict[str, tuple[int, float, float]] = {}
+        err_by_day: dict[str, int] = {}
+        test_by_day: dict[str, tuple[int, int, int]] = {}
+        with self._lock:
+            for row in self._conn.execute(
+                """
+                SELECT date(created_at, 'unixepoch') AS day, COUNT(*) AS n,
+                       COALESCE(AVG(satisfaction), 0.0) AS avg_sat,
+                       COALESCE(SUM(no_issues), 0) AS issue_free
+                FROM feedback_entries
+                WHERE project_slug = ? AND created_at >= ?
+                GROUP BY day
+                """,
+                (project_slug, start_epoch),
+            ).fetchall():
+                fb_by_day[str(row["day"])] = (
+                    int(row["n"]),
+                    float(row["avg_sat"]),
+                    float(row["issue_free"]),
+                )
+            for row in self._conn.execute(
+                """
+                SELECT date(created_at, 'unixepoch') AS day, COUNT(*) AS n
+                FROM error_events
+                WHERE project_slug = ? AND created_at >= ?
+                GROUP BY day
+                """,
+                (project_slug, start_epoch),
+            ).fetchall():
+                err_by_day[str(row["day"])] = int(row["n"])
+            for row in self._conn.execute(
+                """
+                SELECT date(created_at, 'unixepoch') AS day,
+                       SUM(CASE WHEN status = 'passed' THEN 1 ELSE 0 END) AS passed,
+                       SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
+                       SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS errors
+                FROM test_runs
+                WHERE project_slug = ? AND created_at >= ?
+                GROUP BY day
+                """,
+                (project_slug, start_epoch),
+            ).fetchall():
+                test_by_day[str(row["day"])] = (
+                    int(row["passed"] or 0),
+                    int(row["failed"] or 0),
+                    int(row["errors"] or 0),
+                )
+
+        def series(values: dict) -> list:
+            return [values.get(day, 0) for day in day_list]
+
+        fb_counts = series({d: v[0] for d, v in fb_by_day.items()})
+        return {
+            "project_slug": project_slug,
+            "days": day_list,
+            "feedback_counts": fb_counts,
+            "avg_satisfaction": [
+                round(fb_by_day.get(day, (0, 0.0, 0.0))[1], 2) for day in day_list
+            ],
+            "issue_free_pct": [
+                round((fb_by_day.get(day, (0, 0.0, 0.0))[2] / fb_by_day.get(day, (1, 0, 0))[0]) * 100.0, 2)
+                if fb_by_day.get(day, (0, 0.0, 0.0))[0]
+                else 0.0
+                for day in day_list
+            ],
+            "error_counts": series(err_by_day),
+            "test_passed": series({d: v[0] for d, v in test_by_day.items()}),
+            "test_failed": series({d: v[1] + v[2] for d, v in test_by_day.items()}),
+            "pass_rate_pct": [
+                round(
+                    (test_by_day.get(day, (0, 0, 0))[0] / max(1, sum(test_by_day.get(day, (0, 0, 0))))) * 100.0,
+                    2,
+                )
+                if sum(test_by_day.get(day, (0, 0, 0)))
+                else 0.0
+                for day in day_list
+            ],
+        }
+
     def get_admin_report(self, project_slug: str) -> dict[str, object]:
         """Builds full admin quality report including top error clusters and recent feedback."""
         summary = self.get_summary(project_slug)

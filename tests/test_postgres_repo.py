@@ -97,6 +97,10 @@ class PostgresRepositoryIntegrationTests(unittest.TestCase):
         report = repo.get_admin_report(slug)
         self.assertEqual(report["test_summary"]["total_runs"], 2)
         self.assertEqual(report["test_summary"]["pass_rate_pct"], 50.0)
+        series = repo.get_timeseries(slug, 7)
+        self.assertEqual(len(series["days"]), 7)
+        self.assertEqual(sum(series["test_passed"]), 1)
+        self.assertEqual(sum(series["test_failed"]), 1)
         self.assertEqual(report["error_clusters"][0]["occurrences"], 2)
 
         repo.save_idempotency(f"fb:{slug}", "k1", "hash1", 201, {"id": "fb_x"})
