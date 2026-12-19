@@ -7,7 +7,7 @@ Open-source central testing, feedback, error telemetry, and report hub for multi
 
 TestBench is a dependency-free Python service designed to be clean, secure, and incrementally verifiable: projects send feedback and errors to one hub, and maintainers get acclaim analytics, triage, and alerts from one place.
 
-Detailed decisions, edge cases, and learnings are documented in the [Lab Notebook](DEVLOG.md). For a walkthrough of how a request flows through TestBench, see [How TestBench Works](HOW_IT_WORKS.md) and [System Design](docs/SYSTEM_DESIGN.md).
+Detailed decisions, edge cases, and learnings are documented in the [Lab Notebook](DEVLOG.md). For a walkthrough of how a request flows through TestBench, see [How TestBench Works](HOW_IT_WORKS.md), [System Design](docs/SYSTEM_DESIGN.md), and [Deployment](docs/DEPLOYMENT.md).
 
 ## Architecture
 
@@ -85,9 +85,18 @@ curl -X POST localhost:8080/v1/feedback \
 - [x] **Step 11a:** Atomic idempotency, DB-backed health, bounded server + keep-alive, trusted-proxy identity
 - [x] **Step 11b:** Redis rate limiting + outbox worker process
 - [x] **Step 12:** Dashboard and charts (static dashboard + timeseries API)
-- [ ] **Step 13:** Free deployment (Docker Compose + Caddy, Tailscale admin access)
+- [x] **Step 13:** Free deployment (Docker Compose + Caddy, Postgres/Redis, worker, backups)
 - [ ] **Step 14:** Load testing; Go ingest gateway only if measured traffic demands it
 - [ ] **Step 15:** Optional intelligence (anomaly detection, embeddings, LLM digests)
+
+## Deployment
+
+```bash
+cp .env.example .env   # fill in your secrets, set your domain in Caddyfile
+docker compose up -d --build
+```
+
+See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — free-tier friendly (Oracle Always Free / homelab), automatic HTTPS via Caddy, Postgres + Redis + worker, `backup.sh` for dumps.
 
 ## Building and Testing
 

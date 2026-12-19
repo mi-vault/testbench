@@ -1,0 +1,139 @@
+# TestBench production deployment (Step 13): free-tier friendly, single host.
+#
+#   cp .env.example .env        # fill in YOUR secrets (never default values)
+#   # edit the domain in Caddyfile, then:
+#   docker compose up -d --build
+#
+# Only Caddy publishes ports (80/443 -> automatic HTTPS). The app, Postgres,
+# and Redis ports stay on the internal compose network, so admin/ingest
+# tokens only ever travel over TLS.
+
+services:
+  app:
+    build: .
+    # Production server: FastAPI/uvicorn (non-blocking dispatch, Step 10a).
+    # Override to the stdlib server with:
+    #   command: ["python3", "-m", "testbench.server"]
+    command:
+      ["python3", "-m", "uvicorn", "testbench.app:create_fastapi_app",
+       "--factory", "--host", "0.0.0.0", "--port", "8080"]
+    environment:
+      TESTBENCH_ENV: production
+      TESTBENCH_DEBUG: "false"
+      TESTBENCH_HOST: 0.0.0.0
+      TESTBENCH_PORT: "8080"
+      TESTBENCH_ADMIN_TOKEN: ${TESTBENCH_ADMIN_TOKEN:?set TESTBENCH_ADMIN_TOKEN in .env}
+      TESTBENCH_WEBHOOK_SECRET: ${TESTBENCH_WEBHOOK_SECRET:?set TESTBENCH_WEBHOOK_SECRET in .env}
+      TESTBENCH_API_KEY_PEPPER: ${TESTBENCH_API_KEY_PEPPER:?set TESTBENCH_API_KEY_PEPPER in .env}
+      TESTBENCH_DATABASE_URL: postgresql://${POSTGRES_USER:-testbench}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-testbench}
+      TESTBENCH_REDIS_URL: redis://redis:6379/0
+      TESTBENCH_TRUST_PROXY_HEADERS: "true"
+      TESTBENCH_RATE_LIMIT_PER_MIN: ${TESTBENCH_RATE_LIMIT_PER_MIN:-60}
+      TESTBENCH_MAX_WORKERS: ${TESTBENCH_MAX_WORKERS:-32}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    expose:
+      - "8080"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test:
+        ["CMD", "python3", "-c",
+         "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  migrate:
+    build: .
+    command: ["python3", "-m", "alembic", "upgrade", "head"]
+    environment:
+      TESTBENCH_DATABASE_URL: postgresql://${POSTGRES_USER:-testbench}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-testbench}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  worker:
+    build: .
+    command: ["python3", "-m", "testbench.worker"]
+    environment:
+      TESTBENCH_ENV: production
+      TESTBENCH_DEBUG: "false"
+      TESTBENCH_ADMIN_TOKEN: ${TESTBENCH_ADMIN_TOKEN:?set TESTBENCH_ADMIN_TOKEN in .env}
+      TESTBENCH_WEBHOOK_SECRET: ${TESTBENCH_WEBHOOK_SECRET:?set TESTBENCH_WEBHOOK_SECRET in .env}
+      TESTBENCH_API_KEY_PEPPER: ${TESTBENCH_API_KEY_PEPPER:?set TESTBENCH_API_KEY_PEPPER in .env}
+      TESTBENCH_DATABASE_URL: postgresql://${POSTGRES_USER:-testbench}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-testbench}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-testbench}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-testbench}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    expose:
+      - "5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-testbench} -d $${POSTGRES_DB:-testbench}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redis-data:/data
+    expose:
+      - "6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+  caddy:
+    image: caddy:2-alpine
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  postgres-data:
+  redis-data:
+  caddy-data:
+  caddy-config:

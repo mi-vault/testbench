@@ -11,9 +11,12 @@ RUN groupadd --gid 10001 testbench && \
     useradd --uid 10001 --gid testbench --no-create-home --shell /usr/sbin/nologin testbench
 
 WORKDIR /app
-COPY pyproject.toml ./
+COPY pyproject.toml README.md ./
 COPY src ./src
-RUN pip install --no-cache-dir --no-deps . && mkdir -p /data && chown testbench:testbench /data
+COPY alembic.ini ./
+COPY migrations ./migrations
+# Production extras: FastAPI/uvicorn + psycopg/redis/alembic (Step 10b/11b).
+RUN pip install --no-cache-dir ".[api,infra]" && mkdir -p /data && chown testbench:testbench /data
 
 ENV TESTBENCH_DB_PATH=/data/testbench.db
 USER testbench

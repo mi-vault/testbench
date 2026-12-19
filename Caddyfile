@@ -1,0 +1,9 @@
+# Replace testbench.example.com with your real domain (DuckDNS subdomain also
+# works if its DNS points at this host). Caddy provisions + renews TLS certs.
+testbench.example.com {
+	reverse_proxy app:8080
+	encode gzip
+	log {
+		output stdout
+	}
+}

@@ -298,3 +298,22 @@ external services; Redis + the worker process are Step 11b.
   peer by default; first valid `X-Forwarded-For` entry only when
   `TESTBENCH_TRUST_PROXY_HEADERS=true`. Trade-off unchanged from §10: with
   the flag off behind a proxy, all clients share the proxy's bucket.
+
+## 17. Step 13: Free Deployment (Compose + Caddy)
+
+`docker-compose.yml` runs the full production shape on one free host:
+Caddy (only published ports 80/443, automatic TLS) → FastAPI app →
+PostgreSQL 16 + Redis 7, plus a one-shot Alembic `migrate` service that
+app/worker wait on (`service_completed_successfully`), and the outbox
+`worker`. App/Postgres/Redis are `expose`d on the internal network only —
+no published token-bearing ports — with read-only filesystems,
+`cap_drop: ALL`, `no-new-privileges`, healthchecks, and required-from-env
+secrets (compose `${VAR:?…}` fails closed before anything starts).
+
+The Dockerfile now installs the `[api,infra]` extras (FastAPI/uvicorn,
+psycopg, redis, alembic) instead of `--no-deps`, and copies `alembic.ini`
++ `migrations/` so the container can migrate itself. `backup.sh` dumps
+Postgres to timestamped gzips (newest 7 kept). Verified without a Docker
+daemon here: compose YAML parsed and topologically checked (required
+env vars, no published ports beyond Caddy, migrate gating) — a full
+`docker compose up` smoke test is a host-side step (docs/DEPLOYMENT.md).
