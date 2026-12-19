@@ -317,3 +317,22 @@ Postgres to timestamped gzips (newest 7 kept). Verified without a Docker
 daemon here: compose YAML parsed and topologically checked (required
 env vars, no published ports beyond Caddy, migrate gating) — a full
 `docker compose up` smoke test is a host-side step (docs/DEPLOYMENT.md).
+
+## 18. Step 14: Load Testing (k6) — Go Gateway Verdict: Not Needed
+
+`loadtest/k6.js` (smoke/steady/spike arrival-rate scenarios, unique
+idempotency key per iteration) against a local FastAPI/SQLite instance:
+**44,583 requests, 0.00% failed, p95 11.7ms, ~190 req/s** (full numbers in
+docs/LOADTEST.md). The ceiling was the single SQLite write lock
+(~63 ingest iterations/s), not request handling — so the planned Go
+ingest gateway is explicitly not built; PostgreSQL concurrency + replicas
+are the lever if traffic ever demands it.
+
+Two harness bugs found and fixed while measuring (kept here so nobody
+repeats them): (1) piping uvicorn's stdout without draining it deadlocks
+the server once the OS pipe buffer fills — log to a file instead;
+(2) `terminate()` on the `uv run` wrapper leaves the uvicorn child holding
+the port — kill by listening socket, and use a fresh project slug per run.
+An initially-scary 0% summary success rate traced to the script's
+hardcoded slug after the runner went random-slug — a test bug, not an app
+bug (60/60 burst summaries returned 200 in isolation).

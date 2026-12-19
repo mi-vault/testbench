@@ -86,7 +86,7 @@ curl -X POST localhost:8080/v1/feedback \
 - [x] **Step 11b:** Redis rate limiting + outbox worker process
 - [x] **Step 12:** Dashboard and charts (static dashboard + timeseries API)
 - [x] **Step 13:** Free deployment (Docker Compose + Caddy, Postgres/Redis, worker, backups)
-- [ ] **Step 14:** Load testing; Go ingest gateway only if measured traffic demands it
+- [x] **Step 14:** Load testing (k6: 0% failures, p95 ~12ms — Go gateway not needed; see [results](docs/LOADTEST.md))
 - [ ] **Step 15:** Optional intelligence (anomaly detection, embeddings, LLM digests)
 
 ## Deployment
