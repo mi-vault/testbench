@@ -118,6 +118,43 @@ def detect_anomalies(series: dict[str, Any]) -> list[dict[str, Any]]:
     return anomalies
 
 
+def build_digest_prompt(series: dict[str, Any], summary: dict[str, Any]) -> str:
+    """Builds the LLM prompt from rule-based facts only (no raw comments)."""
+    lines = [
+        "Write a short maintainer digest (max 5 sentences) for this project.",
+        "Use only the facts below; do not invent numbers. Mention anomalies first.",
+        "",
+        f"Project: {series.get('project_slug')}",
+        f"Days: {series.get('days')}",
+        f"Feedback/day: {series.get('feedback_counts')}",
+        f"Avg satisfaction: {series.get('avg_satisfaction')}",
+        f"Errors/day: {series.get('error_counts')}",
+        f"Tests passed/day: {series.get('test_passed')}",
+        f"Tests failed/error/day: {series.get('test_failed')}",
+        f"Pass rate %: {series.get('pass_rate_pct')}",
+        f"Anomalies ({summary.get('anomaly_count', 0)}):",
+    ]
+    for anomaly in summary.get("anomalies") or []:
+        lines.append(f"- {anomaly.get('message')}")
+    return "\n".join(lines)
+
+
+def deterministic_digest(series: dict[str, Any], summary: dict[str, Any]) -> str:
+    """Rule-based digest used whenever no LLM provider is configured."""
+    slug = series.get("project_slug") or "project"
+    anomalies = summary.get("anomalies") or []
+    if anomalies:
+        body = "; ".join(str(a.get("message", "")) for a in anomalies)
+        return f"{slug}: {len(anomalies)} anomaly(ies) detected — {body}."
+    errors = sum(int(v) for v in (series.get("error_counts") or []))
+    passed = sum(int(v) for v in (series.get("test_passed") or []))
+    failed = sum(int(v) for v in (series.get("test_failed") or []))
+    return (
+        f"{slug}: no anomalies in the last {len(series.get('days') or [])} days "
+        f"({errors} errors, {passed} tests passed, {failed} failed/error)."
+    )
+
+
 def summarize(series: dict[str, Any]) -> dict[str, Any]:
     """Bundle anomalies with cheap trend context for the dashboard/report."""
     anomalies = detect_anomalies(series)

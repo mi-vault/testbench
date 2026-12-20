@@ -350,3 +350,20 @@ carries day/metric/value/baseline/z-score/message, and the dashboard shows
 them in an amber panel beside the charts (insights failures never block
 the charts). Embeddings/LLM digests remain Step 15b, gated on a user-
 supplied API key — rules stay the source of truth, models only suggest.
+
+## 20. Step 15b: Optional LLM Digest (`llm.py`)
+
+`GET /v1/admin/insights/digest` returns the 15a summary plus a `digest`
+object. `LlmDigestClient` talks to any OpenAI-compatible
+`/chat/completions` endpoint (stdlib `urllib` only — zero new
+dependencies) with an injectable transport for tests. The prompt is built
+exclusively from rule-based facts (series aggregates + anomaly messages);
+no raw comments ever leave the server. Behaviour matrix: provider
+unconfigured → deterministic rules digest (`source: "rules"`); provider
+errors/empty replies → same text with `source: "rules-fallback"`; success
+→ `source: "llm"` with the model name. Config is fail-closed like the
+rest: setting `TESTBENCH_LLM_BASE_URL` requires key + model, and the URL
+is scheme-validated in `Settings` (the one `urlopen` is annotated on that
+basis for Ruff S310/Bandit B310). The dashboard shows the digest in its
+own panel and never blocks charts when it fails. Embeddings remain
+deferred — nothing in the current features needs them.

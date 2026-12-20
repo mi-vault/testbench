@@ -63,8 +63,14 @@ class Settings:
     max_body_bytes: int = 65536
     trust_proxy_headers: bool = False
     max_workers: int = 32
+    # Step 15b (optional): LLM digest provider. Empty base URL = disabled.
+    llm_base_url: str = ""
+    llm_api_key: str = ""
+    llm_model: str = ""
 
     def __post_init__(self) -> None:
+        if self.llm_base_url:
+            object.__setattr__(self, "llm_base_url", self.llm_base_url.rstrip("/"))
         if self.env not in ("production", "staging", "development"):
             raise ConfigError("TESTBENCH_ENV must be production, staging, or development")
         if self.env == "production" and self.debug:
@@ -77,6 +83,14 @@ class Settings:
             parsed_redis = urlparse(self.redis_url)
             if parsed_redis.scheme not in ("redis", "rediss") or not parsed_redis.netloc:
                 raise ConfigError("TESTBENCH_REDIS_URL must be a redis:// or rediss:// URL")
+        if self.llm_base_url:
+            parsed_llm = urlparse(self.llm_base_url)
+            if parsed_llm.scheme not in ("http", "https") or not parsed_llm.netloc:
+                raise ConfigError("TESTBENCH_LLM_BASE_URL must be an http(s) URL")
+            if not self.llm_api_key or not self.llm_model:
+                raise ConfigError(
+                    "TESTBENCH_LLM_API_KEY and TESTBENCH_LLM_MODEL are required when TESTBENCH_LLM_BASE_URL is set"
+                )
         if self.rate_limit_per_min <= 0 or self.max_body_bytes <= 0:
             raise ConfigError("Limits must be positive integers")
         if not 1 <= self.max_workers <= 512:
@@ -111,4 +125,7 @@ class Settings:
                 src.get("TESTBENCH_TRUST_PROXY_HEADERS"), default=False
             ),
             max_workers=_parse_int(src, "TESTBENCH_MAX_WORKERS", 32),
+            llm_base_url=src.get("TESTBENCH_LLM_BASE_URL", "").strip().rstrip("/"),
+            llm_api_key=src.get("TESTBENCH_LLM_API_KEY", "").strip(),
+            llm_model=src.get("TESTBENCH_LLM_MODEL", "").strip(),
         )

@@ -110,6 +110,25 @@ async function loadDashboard(event) {
     `Tests passed: ${sum(data.test_passed)} · failed/error: ${sum(data.test_failed)}`;
   statusEl.textContent = `Showing ${data.days.length} days for ${data.project_slug}.`;
 
+  // Step 15b: digest panel (optional LLM; falls back to rules server-side).
+  try {
+    const digResp = await fetch(
+      `/v1/admin/insights/digest?project=${encodeURIComponent(project)}&days=${encodeURIComponent(days)}`,
+      { headers: { Authorization: `Bearer ${token}` } },
+    );
+    const digData = await digResp.json().catch(() => ({}));
+    const panel = $("digest-panel");
+    const el = $("digest");
+    if (digResp.ok && digData.digest?.text) {
+      el.textContent = digData.digest.text;
+      panel.hidden = false;
+    } else {
+      panel.hidden = true;
+    }
+  } catch {
+    $("digest-panel").hidden = true;
+  }
+
   // Step 15a: anomaly panel (same load; failures here never block charts).
   try {
     const insResp = await fetch(

@@ -8,6 +8,7 @@ from urllib.parse import parse_qs, urlparse
 
 from testbench.config import Settings
 from testbench.insights import summarize as summarize_insights
+from testbench.llm import LlmDigestClient
 from testbench.scale import RateLimiter, create_rate_limiter
 from testbench.security import (
     SECURITY_HEADERS,
@@ -399,6 +400,22 @@ class TestBenchService:
                         raise InputError("days must be between 1 and 90")
                     series = self.repo.get_timeseries(ins_slug, ins_days)
                     return self._json(200, summarize_insights(series))
+
+                if method == "GET" and path == "/v1/admin/insights/digest":
+                    project = qs.get("project", [""])[0].strip()
+                    if not project:
+                        raise InputError("project query parameter is required")
+                    dig_slug = sanitize_slug(project)
+                    try:
+                        dig_days = int(qs.get("days", ["14"])[0])
+                    except ValueError as exc:
+                        raise InputError("days must be an integer") from exc
+                    if not 1 <= dig_days <= 90:
+                        raise InputError("days must be between 1 and 90")
+                    series = self.repo.get_timeseries(dig_slug, dig_days)
+                    summary = summarize_insights(series)
+                    digest = LlmDigestClient(self.settings).digest(series, summary)
+                    return self._json(200, {**summary, "digest": digest})
 
                 if method == "GET" and path.startswith("/v1/admin/reports/"):
                     slug = sanitize_slug(path[len("/v1/admin/reports/") :])
