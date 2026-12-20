@@ -87,7 +87,8 @@ curl -X POST localhost:8080/v1/feedback \
 - [x] **Step 12:** Dashboard and charts (static dashboard + timeseries API)
 - [x] **Step 13:** Free deployment (Docker Compose + Caddy, Postgres/Redis, worker, backups)
 - [x] **Step 14:** Load testing (k6: 0% failures, p95 ~12ms — Go gateway not needed; see [results](docs/LOADTEST.md))
-- [ ] **Step 15:** Optional intelligence (anomaly detection, embeddings, LLM digests)
+- [x] **Step 15a:** Explainable anomaly detection (admin insights endpoint + dashboard panel)
+- [ ] **Step 15b:** Optional embeddings / LLM digests (needs an API key; rules stay source of truth)
 
 ## Deployment
 

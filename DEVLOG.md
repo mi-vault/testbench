@@ -336,3 +336,17 @@ the port — kill by listening socket, and use a fresh project slug per run.
 An initially-scary 0% summary success rate traced to the script's
 hardcoded slug after the runner went random-slug — a test bug, not an app
 bug (60/60 burst summaries returned 200 in isolation).
+
+## 19. Step 15a: Explainable Anomaly Detection (`insights.py`)
+
+`GET /v1/admin/insights/anomalies?project=&days=` runs `detect_anomalies`
+over the Step 12 timeseries — no ML dependencies, no API keys, no new
+services. Rules (calibrated in `tests/test_insights.py`): error spikes via
+modified z-score ≥ 6 vs the trailing 14-day median/MAD with a ≥5/day floor
+(quiet-project 0→2 noise never alerts); satisfaction drops ≥0.8 points and
+pass-rate drops ≥25 points vs trailing median, only on days with feedback/
+test activity respectively; first 7 days are baseline-only. Every flag
+carries day/metric/value/baseline/z-score/message, and the dashboard shows
+them in an amber panel beside the charts (insights failures never block
+the charts). Embeddings/LLM digests remain Step 15b, gated on a user-
+supplied API key — rules stay the source of truth, models only suggest.

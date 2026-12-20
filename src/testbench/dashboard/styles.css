@@ -16,3 +16,5 @@ label { display: flex; flex-direction: column; gap: 0.25rem; font-size: 0.9rem; 
 input, select, button { font-size: 1rem; padding: 0.4rem 0.6rem; }
 section { margin: 1.5rem 0; }
 svg { width: 100%; height: auto; background: #f8f8f8; border: 1px solid #ddd; }
+#anomalies-panel { border: 1px solid #f2c14e; background: #fff8e6; border-radius: 8px; padding: 0.75rem 1rem; }
+#anomalies li { margin: 0.25rem 0; }

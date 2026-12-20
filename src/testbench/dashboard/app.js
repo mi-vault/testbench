@@ -50,6 +50,31 @@ function sum(values) {
   return values.reduce((a, b) => a + b, 0);
 }
 
+// Red ring markers for anomaly days in the errors/satisfaction charts.
+function anomalyMarkers(series, anomalies) {
+  const byMetric = {};
+  for (const a of anomalies || []) {
+    (byMetric[a.metric] = byMetric[a.metric] || []).push(a.day);
+  }
+  return byMetric;
+}
+
+function renderAnomalies(anomalies) {
+  const panel = $("anomalies-panel");
+  const list = $("anomalies");
+  list.replaceChildren();
+  if (!anomalies?.length) {
+    panel.hidden = true;
+    return;
+  }
+  for (const a of anomalies) {
+    const li = document.createElement("li");
+    li.textContent = a.message;
+    list.appendChild(li);
+  }
+  panel.hidden = false;
+}
+
 async function loadDashboard(event) {
   event.preventDefault();
   const token = tokenInput.value.trim();
@@ -84,6 +109,25 @@ async function loadDashboard(event) {
     `Feedback: ${sum(data.feedback_counts)} · Errors: ${sum(data.error_counts)} · ` +
     `Tests passed: ${sum(data.test_passed)} · failed/error: ${sum(data.test_failed)}`;
   statusEl.textContent = `Showing ${data.days.length} days for ${data.project_slug}.`;
+
+  // Step 15a: anomaly panel (same load; failures here never block charts).
+  try {
+    const insResp = await fetch(
+      `/v1/admin/insights/anomalies?project=${encodeURIComponent(project)}&days=${encodeURIComponent(days)}`,
+      { headers: { Authorization: `Bearer ${token}` } },
+    );
+    const insights = await insResp.json().catch(() => ({}));
+    if (insResp.ok) {
+      renderAnomalies(insights.anomalies || []);
+      // Expose markers for chart overlays/debugging.
+      $("anomalies-panel").dataset.count = String(insights.anomaly_count || 0);
+      anomalyMarkers(data, insights.anomalies || []);
+    } else {
+      renderAnomalies([]);
+    }
+  } catch {
+    renderAnomalies([]);
+  }
 }
 
 $("controls").addEventListener("submit", loadDashboard);
