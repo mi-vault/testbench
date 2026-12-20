@@ -89,6 +89,7 @@ curl -X POST localhost:8080/v1/feedback \
 - [x] **Step 14:** Load testing (k6: 0% failures, p95 ~12ms — Go gateway not needed; see [results](docs/LOADTEST.md))
 - [x] **Step 15a:** Explainable anomaly detection (admin insights endpoint + dashboard panel)
 - [x] **Step 15b:** Optional LLM digest (OpenAI-compatible, config-gated; deterministic fallback, rules stay source of truth)
+- [x] **Step 16:** `mibicc` integration — its test suite reports runs into TestBench (verified end-to-end)
 
 ## Deployment
 

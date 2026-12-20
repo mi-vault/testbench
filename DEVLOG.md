@@ -367,3 +367,21 @@ is scheme-validated in `Settings` (the one `urlopen` is annotated on that
 basis for Ruff S310/Bandit B310). The dashboard shows the digest in its
 own panel and never blocks charts when it fails. Embeddings remain
 deferred — nothing in the current features needs them.
+
+## 21. Step 16: `mibicc` Integration (test-run reporter)
+
+`mibicc/test.sh` now times each `assert`/`assert_target` case and reports
+to TestBench via `mibicc/testbench_report.py` (stdlib, best-effort: every
+failure is swallowed and the suite's behavior/exit codes are unchanged).
+Failures post immediately (→ `test.failed` outbox alert); passes are
+counted locally and flushed as ONE summary record (`N passed (summary)`,
+avg duration) — minimal API volume. The commit SHA comes from
+`git rev-parse HEAD` (auto) or `TESTBENCH_COMMIT_SHA`.
+
+Verified end-to-end inside WSL (TestBench + `make test` same host):
+healthy run → exit 0, report shows `404 passed (summary)` at 100% pass
+rate (durations inflated by `/mnt/c` filesystem overhead — harmless);
+deliberately broken assert → exit 1 preserved, failed record with
+`expected 99, got 42` landed. WSL gotcha recorded: under NAT networking
+the Windows host's `127.0.0.1` is unreachable from the VM (gateway IP or
+same-host deployment needed).
