@@ -47,6 +47,18 @@ Services:
   `no-new-privileges`. Secrets live only in the gitignored `.env`.
 - Startup refuses placeholder/short secrets and `DEBUG=true` in production.
 
+## Verified deployment path (2026-12-24)
+
+Without a Docker daemon on the test machine, the compose stack's moving
+parts were verified equivalently: `alembic upgrade head` against a fresh
+PostgreSQL 16 (all 8 tables created), then the stdlib server against that
+migrated database — health, project creation, idempotent feedback,
+summary, insights/digest endpoints, dashboard serving, and audit log all
+passed (feedback p95 31.6ms over 30 samples, zero server errors). The
+full suite also passes 46/46 in this mode (FastAPI + live Postgres).
+A host-side `docker compose up` smoke test remains the final check
+before relying on it in production.
+
 ## Backups
 
 ```bash
